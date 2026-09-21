@@ -83,6 +83,50 @@ export type RecordingFilter = {
   participantId?: string;
 };
 
+export type RatingQueueCounts = { pending: number; reviewed: number; unclear: number };
+
+/**
+ * Header counts, WITHOUT fetching a single recording row.
+ *
+ * RatingQueue used to derive these by fetching every recording ever collected
+ * (`includeRated: true`) on every mount and on every window focus. That is
+ * fine at hundreds of recordings; it is not a viable pattern once the count
+ * reaches the thousands this study is heading toward, where "just to show a
+ * number in the header" would mean re-downloading the entire history of the
+ * project on every tab switch. `head: true` asks Postgres for a row count and
+ * returns zero rows over the wire.
+ */
+export async function getRatingQueueCounts(): Promise<RatingQueueCounts> {
+  const [{ count: pending, error: e1 }, { count: reviewed, error: e2 }, { count: unclear, error: e3 }] =
+    await Promise.all([
+      supabase.from('audio_recordings').select('id', { count: 'exact', head: true }).eq('rating_status', 'pending'),
+      supabase.from('audio_recordings').select('id', { count: 'exact', head: true }).eq('rating_status', 'rated'),
+      supabase.from('audio_recordings').select('id', { count: 'exact', head: true }).eq('primary_verdict', 'unclear'),
+    ]);
+  for (const e of [e1, e2, e3]) if (e) fail('Could not load rating queue counts', e);
+  return { pending: pending ?? 0, reviewed: reviewed ?? 0, unclear: unclear ?? 0 };
+}
+
+/**
+ * The fixed set of subtasks that ever produce audio, read from the item bank
+ * rather than derived from whatever recordings happen to be loaded.
+ *
+ * Deriving this from the fetched rows (the original implementation) meant the
+ * filter dropdown silently lost a subdomain the moment every recording in it
+ * had been rated and the default view stopped fetching rated rows -- the
+ * option a researcher most wants ("show me 2.6 specifically") would vanish
+ * exactly when that subtask was fully caught up.
+ */
+export async function getAudioSubdomains(): Promise<string[]> {
+  const { data, error } = await supabase
+    .from('items')
+    .select('subdomain')
+    .eq('response_format', 'AUDIO_RECORD')
+    .not('subdomain', 'is', null);
+  if (error) fail('Could not load audio subdomains', error);
+  return [...new Set((data ?? []).map((r) => r.subdomain as string))].sort();
+}
+
 type RatingQueueViewRow = Database['public']['Views']['rating_queue_v1']['Row'];
 
 function toRatingQueueRow(r: RatingQueueViewRow): RatingQueueRow {
@@ -626,6 +670,52 @@ async function fetchFullExportRows(): Promise<Record<string, unknown>[]> {
     if (data.length < EXPORT_PAGE_SIZE) break;
   }
   return rows;
+}
+
+/**
+ * Same shape as fetchFullExportRows, against `ml_ready_export_v1` (migration
+ * 0031) instead — full_export_v1 plus `computed_correct` and
+ * `audio_capture_ok`, the answer-key resolution a researcher would otherwise
+ * have to reimplement per response_format (see the view's own doc comment for
+ * why that is easy to get wrong silently rather than loudly).
+ */
+async function fetchMlReadyExportRows(): Promise<Record<string, unknown>[]> {
+  const rows: Record<string, unknown>[] = [];
+  for (let from = 0; ; from += EXPORT_PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from('ml_ready_export_v1')
+      .select('*')
+      .range(from, from + EXPORT_PAGE_SIZE - 1);
+    if (error) fail('Could not load the ML-ready export data', error);
+    if (!data || data.length === 0) break;
+    rows.push(...(data as Record<string, unknown>[]));
+    if (data.length < EXPORT_PAGE_SIZE) break;
+  }
+  return rows;
+}
+
+/**
+ * Same file as downloadFullExportCsv, plus `computed_correct` and
+ * `audio_capture_ok`. This is the file to hand to a model, not the raw one:
+ * the raw export makes you re-derive which of three columns is the answer key
+ * for a given row's response_format, and getting that wrong returns an
+ * all-NULL or all-false column that looks like data rather than an error.
+ */
+export async function downloadMlReadyExportCsv(): Promise<number> {
+  const rows = await fetchMlReadyExportRows();
+  if (rows.length === 0) return 0;
+
+  await Promise.all(
+    rows.map(async (row) => {
+      const path = row.audio_storage_path as string | null;
+      row.audio_url = path
+        ? await signedUrl(AUDIO_BUCKET, path, EXPORT_AUDIO_URL_EXPIRY_SECONDS).catch(() => null)
+        : null;
+    }),
+  );
+
+  triggerCsvDownload(rows, 'badsq-ml-ready-export');
+  return rows.length;
 }
 
 function csvEscape(value: unknown): string {

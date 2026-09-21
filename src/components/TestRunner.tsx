@@ -1764,6 +1764,30 @@ function ItemScreen({
     markStimulusEnded();
   }
 
+  /**
+   * The OS paused this element without the browser ever firing `ended` or
+   * `error` -- a phone call is the classic real-world cause, and an
+   * unreliable mobile connection can produce the same thing if the browser
+   * simply gives up buffering rather than raising an error.
+   *
+   * Without this handler `playing` never clears: reaching the end of a clip
+   * ALSO fires `pause` immediately before `ended` (that ordering is part of
+   * the HTML spec, not a browser quirk), so clearing it here is safe for a
+   * normal completion too -- handleInstructionEnded/handleStimulusEnded don't
+   * depend on `playing` still being set when they run a moment later.
+   *
+   * This is the SAME failure the reload path already fixes (instructionDone
+   * seeded from the persisted play count, canPlayInstruction/canPlayStimulus
+   * offering a forced retry), but it closes the gap where the tab survives
+   * the interruption and no reload ever happens: without this, `audioLocked`
+   * stayed true until the page was reloaded, locking the OTHER clip, the
+   * microphone and every replay button for an item that never even failed --
+   * it just never got a chance to say it was done.
+   */
+  function handleAudioPause(which: 'instruction' | 'stimulus') {
+    setPlaying((cur) => (cur === which ? null : cur));
+  }
+
   // Every actual playback counts toward the cap, including the first -- audio
   // never autoplays, so there is no implicit free play to reserve budget for.
   // Instruction and stimulus have SEPARATE budgets of the same size: Domain 1
@@ -1970,6 +1994,7 @@ function ItemScreen({
           src={instructionSignedUrl}
           preload="none"
           onEnded={handleInstructionEnded}
+          onPause={() => handleAudioPause('instruction')}
           onCanPlay={() => clearAudioFailure('instruction')}
           onError={() => void handleAudioError('instruction')}
         />
@@ -1980,6 +2005,7 @@ function ItemScreen({
           src={stimulusSignedUrl}
           preload="none"
           onEnded={handleStimulusEnded}
+          onPause={() => handleAudioPause('stimulus')}
           onCanPlay={() => clearAudioFailure('stimulus')}
           onError={() => void handleAudioError('stimulus')}
         />

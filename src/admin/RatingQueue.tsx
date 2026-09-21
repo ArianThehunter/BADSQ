@@ -10,40 +10,69 @@
  * submitPrimaryRating()'s doc comment for the 0010 -> 0013 history.
  *
  * Rewritten from a seven-column table to filtered cards: this screen is used
- * to work through a backlog one recording at a time, so it now loads every
- * recording once, shows real progress, and lets a reviewer take one subdomain
- * at a time (rating all of 2.6 in a row is faster and more consistent than
- * jumping between task types).
+ * to work through a backlog one recording at a time, so it shows real
+ * progress and lets a reviewer take one subdomain at a time (rating all of
+ * 2.6 in a row is faster and more consistent than jumping between task
+ * types).
+ *
+ * Default fetch is PENDING ONLY, not "every recording ever collected" — see
+ * the doc comment on `load` below for why that distinction matters once the
+ * study is in the thousands of recordings rather than hundreds.
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ResearcherProfile } from '../lib/supabaseClient';
-import { listRecordings, listSecondRatingQueue, type RatingQueueRow } from '../lib/adminData';
+import {
+  listRecordings,
+  listSecondRatingQueue,
+  getRatingQueueCounts,
+  getAudioSubdomains,
+  type RatingQueueRow,
+  type RatingQueueCounts,
+} from '../lib/adminData';
 import RecordingCard from './RecordingCard';
 
 export default function RatingQueue({ profile }: { profile: ResearcherProfile }) {
   const [rows, setRows] = useState<RatingQueueRow[] | null>(null);
+  const [counts, setCounts] = useState<RatingQueueCounts | null>(null);
+  const [subdomains, setSubdomains] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [showReviewed, setShowReviewed] = useState(false);
   const [subdomain, setSubdomain] = useState<string>('all');
   const [tab, setTab] = useState<'primary' | 'second'>('primary');
   const [secondRows, setSecondRows] = useState<RatingQueueRow[] | null>(null);
 
+  /**
+   * `rows` is scoped to `showReviewed`, NOT "everything ever collected".
+   *
+   * The previous version fetched every recording in the study on every load
+   * so the header counts and the "show reviewed" toggle both had the full
+   * picture in memory already. That is the wrong invariant for a dataset that
+   * only grows: the payload was bounded by the study's all-time total rather
+   * than by outstanding work, and it was re-fetched on every window focus.
+   * Header counts now come from getRatingQueueCounts() (a row count, not a row
+   * payload); the default fetch is pending-only, so its size tracks the
+   * backlog the team actually has to clear rather than history. Turning
+   * "show reviewed" on is the one path that intentionally pulls more, and
+   * listRecordings already pages arbitrarily large results when it does.
+   */
   const load = useCallback(async () => {
     try {
-      // Everything, always: the counts below need the full picture, and
-      // switching filters should not re-query.
-      const [all, second] = await Promise.all([
-        listRecordings({ includeRated: true }),
+      const [all, second, c, subs] = await Promise.all([
+        listRecordings({ includeRated: showReviewed }),
         listSecondRatingQueue(profile.id),
+        getRatingQueueCounts(),
+        getAudioSubdomains(),
       ]);
       setRows(all);
       setSecondRows(second);
+      setCounts(c);
+      setSubdomains(subs);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [profile.id]);
+  }, [profile.id, showReviewed]);
 
   useEffect(() => {
     // (oxlint flags this as react/set-state-in-effect; not applicable — load()'s
@@ -63,18 +92,6 @@ export default function RatingQueue({ profile }: { profile: ResearcherProfile })
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
   }, [load]);
-
-  const subdomains = useMemo(() => {
-    const set = new Set<string>();
-    for (const r of rows ?? []) if (r.subdomain) set.add(r.subdomain);
-    return [...set].sort();
-  }, [rows]);
-
-  // "Reviewed" means a verdict was recorded — including 'unclear', which is a
-  // finished decision, not outstanding work.
-  const pendingTotal = (rows ?? []).filter((r) => r.verdict == null).length;
-  const reviewedTotal = (rows ?? []).filter((r) => r.verdict != null).length;
-  const unclearTotal = (rows ?? []).filter((r) => r.verdict === 'unclear').length;
 
   const visible = useMemo(
     () =>
@@ -99,10 +116,10 @@ export default function RatingQueue({ profile }: { profile: ResearcherProfile })
     <div>
       <div className="row-between">
         <h2>Rating queue</h2>
-        {rows && (
+        {counts && (
           <p className="small muted">
-            <strong>{pendingTotal}</strong> to review · {reviewedTotal} done
-            {unclearTotal > 0 && ` (${unclearTotal} unclear)`}
+            <strong>{counts.pending}</strong> to review · {counts.reviewed} done
+            {counts.unclear > 0 && ` (${counts.unclear} unclear)`}
           </p>
         )}
       </div>
@@ -183,13 +200,13 @@ export default function RatingQueue({ profile }: { profile: ResearcherProfile })
         </label>
       </div>
 
-      {rows === null ? (
+      {rows === null || counts === null ? (
         <p className="muted">Loading…</p>
       ) : visible.length === 0 ? (
         <p className="muted">
-          {rows.length === 0
+          {counts.pending + counts.reviewed === 0
             ? 'No audio recordings have been submitted yet.'
-            : pendingTotal === 0
+            : counts.pending === 0
               ? 'All recordings have been reviewed. ✓'
               : 'Nothing matches these filters.'}
         </p>

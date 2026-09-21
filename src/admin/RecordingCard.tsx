@@ -26,6 +26,7 @@ import {
   type AudioVerdict,
   type RatingQueueRow,
 } from '../lib/adminData';
+import { MIN_RECORDING_BYTES } from '../lib/media';
 
 /**
  * 'primary' -- the ordinary rating pass.
@@ -145,13 +146,17 @@ export default function RecordingCard({
         </p>
       )}
 
-      {/* A 0-byte upload plays as silence with no error, so a rater has no way
-          to tell it apart from a child who said nothing — or from their own
-          speakers being off. Say so plainly instead. */}
-      {row.fileSizeBytes === 0 && (
+      {/* Below the calibrated floor: a WebM/Opus container with zero audio
+          frames lands at 0/110/310/644 bytes in this dataset, and the
+          smallest file that has ever carried real speech is 1262. A file this
+          small plays as silence or a decode error with no exception thrown,
+          so a rater has no way to tell "empty file" from "child said
+          nothing" or "my speakers are off" by ear alone -- the exact size is
+          shown so the judgment call isn't a guess. */}
+      {row.fileSizeBytes != null && row.fileSizeBytes < MIN_RECORDING_BYTES && (
         <div className="notice notice-error small">
-          This file is empty (0 bytes) — no audio was captured. Nothing will play. Rate it
-          <strong> unclear</strong>.
+          This file is {row.fileSizeBytes} bytes{row.durationMs != null ? ` (recorded as ${row.durationMs} ms)` : ''}
+          {' '}— too small to contain speech. Nothing will play. Rate it <strong>unclear</strong>.
         </div>
       )}
 
@@ -159,7 +164,11 @@ export default function RecordingCard({
         {audioUrl ? (
           <audio controls autoPlay src={audioUrl} />
         ) : (
-          <button type="button" onClick={() => void loadAndPlay()} disabled={row.fileSizeBytes === 0}>
+          <button
+            type="button"
+            onClick={() => void loadAndPlay()}
+            disabled={row.fileSizeBytes != null && row.fileSizeBytes < MIN_RECORDING_BYTES}
+          >
             ▶ Play recording
           </button>
         )}

@@ -715,6 +715,19 @@ export type Database = {
         }
         Relationships: []
       }
+      /**
+       * full_export_v1 plus computed_correct and audio_capture_ok (migration
+       * 0031). Typed as an extension of full_export_v1's Row rather than
+       * repeated field-by-field, since that is exactly what the view's own
+       * `select f.*, ...` does.
+       */
+      ml_ready_export_v1: {
+        Row: Database['public']['Views']['full_export_v1']['Row'] & {
+          computed_correct: boolean | null
+          audio_capture_ok: boolean | null
+        }
+        Relationships: []
+      }
       full_export_v1: {
         Row: {
           age_years: number | null

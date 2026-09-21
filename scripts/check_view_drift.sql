@@ -148,7 +148,24 @@ allowlist(view_name, out_col, reason) as (
     ('participant_summary_v1', 'd5_2_replays', 'computed aggregate, not a passthrough of any base column'),
     ('participant_summary_v1', 'sr_answered', 'computed aggregate, not a passthrough of any base column'),
     ('participant_summary_v1', 'sr_mean_latency_ms', 'computed aggregate, not a passthrough of any base column'),
-    ('public_items', 'practice_correct_answer', 'items.correct_answer, exposed ONLY for demo items (migration 0017); renamed so it can never be mistaken for the real key')
+    ('public_items', 'practice_correct_answer', 'items.correct_answer, exposed ONLY for demo items (migration 0017); renamed so it can never be mistaken for the real key'),
+
+    -- Migrations 0029/0030 added three views and never added their aliases
+    -- here, so the gate had been failing on all three since the day they
+    -- shipped -- the exact "always fails, protects nothing" state this file's
+    -- own header warns about. Found and fixed 2026-09-22 while auditing for
+    -- something unrelated.
+    ('participant_roster_v1', 'session_status', 'sessions.status, aliased to say whose status it is on a roster keyed by participant'),
+    ('participant_roster_v1', 'response_count', 'computed aggregate, not a passthrough of any base column'),
+    ('participant_roster_v1', 'recording_count', 'computed aggregate, not a passthrough of any base column'),
+    ('participant_roster_v1', 'recordings_pending', 'computed aggregate, not a passthrough of any base column'),
+    ('participant_roster_v1', 'recordings_empty', 'computed aggregate (file_size_bytes < 800), not a passthrough of any base column'),
+    ('rating_queue_v1', 'audio_id', 'audio_recordings.id, aliased so it cannot be confused with responses.id in a join'),
+    ('rating_overwrites_v1', 'replaced_by', 'audio_rating_events.rater_id, renamed to say what the value means in this view'),
+
+    -- Migration 0031.
+    ('ml_ready_export_v1', 'computed_correct', 'computed per response_format from three different source columns -- see the view''s own comment'),
+    ('ml_ready_export_v1', 'audio_capture_ok', 'computed from audio_recordings.file_size_bytes against the 800-byte floor')
 )
 select
   c.view_name,

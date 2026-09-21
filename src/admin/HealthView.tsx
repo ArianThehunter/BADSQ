@@ -13,6 +13,7 @@ import {
   deleteExpiredAudio,
   downloadFullExportCsv,
   downloadParticipantSummaryCsv,
+  downloadMlReadyExportCsv,
   type HealthSummary,
   type RetentionSummary,
 } from '../lib/adminData';
@@ -81,6 +82,23 @@ export default function HealthView() {
     setExportMessage(null);
     try {
       const count = await downloadFullExportCsv();
+      setExportMessage(
+        count === 0
+          ? 'No responses exist yet — nothing to export.'
+          : `Downloaded ${count} response row(s) as CSV.`,
+      );
+    } catch (err) {
+      setExportMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  async function handleMlExport() {
+    setExporting(true);
+    setExportMessage(null);
+    try {
+      const count = await downloadMlReadyExportCsv();
       setExportMessage(
         count === 0
           ? 'No responses exist yet — nothing to export.'
@@ -197,27 +215,59 @@ export default function HealthView() {
       <div className="notice" style={{ marginTop: '1.5rem' }}>
         <h3 style={{ marginTop: 0 }}>Exports</h3>
         <p className="muted small">
-          Two files over the same data at different grains. Take the response-level file for
-          cleaning and modelling, the participant-level one for charts and comparing children.
+          Three files over the same underlying data. Take the ML-ready file for modelling, the
+          plain response-level file only if you need the untouched raw columns, and the
+          participant-level file for charts and comparing children.
         </p>
 
-        <h4 style={{ marginBottom: '0.25rem' }}>1. Response level — one row per answer</h4>
+        <h4 style={{ marginBottom: '0.25rem' }}>1. Response level, ML-ready — one row per answer</h4>
+        <p className="muted small">
+          Everything in the plain response-level export below, plus two columns worth using
+          instead of re-deriving them yourself:
+        </p>
+        <ul className="small muted" style={{ marginTop: '0.25rem' }}>
+          <li>
+            <code>computed_correct</code> — the right answer-key column resolved for that row's own
+            format. The answer key lives in three different places depending on format
+            (<code>correct_option_key</code> for choice formats, <code>correct_answer</code> for
+            typed/spoken ones, a rater's <code>audio_review_verdict</code> for recordings), and{' '}
+            <code>is_scored</code> is <strong>not</strong> a reliable filter for "has a correct
+            answer" — several formally-unscored item types (pseudoword/rhyme judgment, spelling
+            MCQ, flash judgment) carry a full answer key despite <code>is_scored = false</code>.
+            Getting the wrong column for a format doesn't error, it just returns an all-NULL
+            column that looks like real data.
+          </li>
+          <li>
+            <code>audio_capture_ok</code> — whether a spoken response is large enough to physically
+            contain speech. A small number of early recordings are container files with no audio
+            in them; they upload and play (or fail to play) exactly like a real short answer, so
+            this flag exists rather than requiring you to know the byte threshold.
+          </li>
+        </ul>
+        <button type="button" className="primary" disabled={exporting} onClick={() => void handleMlExport()}>
+          {exporting ? 'Preparing…' : 'Download ML-ready CSV'}
+        </button>
+
+        <h4 style={{ marginBottom: '0.25rem', marginTop: '1.25rem' }}>
+          2. Response level, raw — one row per answer
+        </h4>
         <p className="muted small">
           Every raw column collected about every participant, including background info, consent
-          answers, latency, replay counts, and audio metadata. <code>is_correct</code> is
-          intentionally NULL for every format — all scoring happens in your own offline analysis
-          against the answer key in the item bank. For <code>AUDIO_RECORD</code> responses the
+          answers, latency, replay counts, and audio metadata, with no derived columns added.{' '}
+          <code>is_correct</code> is intentionally NULL for every format — all scoring happens in
+          your own offline analysis against the answer key in the item bank, which is what the
+          ML-ready file above already does for you. For <code>AUDIO_RECORD</code> responses the
           export also includes a playable URL (valid 90 days; <code>audio_storage_path</code> lets
           you regenerate it afterwards) and the reviewer's verdict as{' '}
           <code>audio_review_verdict</code> — <code>correct</code>, <code>incorrect</code> or{' '}
           <code>unclear</code>.
         </p>
-        <button type="button" className="primary" disabled={exporting} onClick={() => void handleExport()}>
-          {exporting ? 'Preparing…' : 'Download response-level CSV'}
+        <button type="button" disabled={exporting} onClick={() => void handleExport()}>
+          {exporting ? 'Preparing…' : 'Download raw response-level CSV'}
         </button>
 
         <h4 style={{ marginBottom: '0.25rem', marginTop: '1.25rem' }}>
-          2. Participant level — one row per child
+          3. Participant level — one row per child
         </h4>
         <p className="muted small">
           Demographics, consent answers and session length, then per-subdomain summaries (items
