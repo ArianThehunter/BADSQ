@@ -25,6 +25,27 @@ function fail(context: string, error: { message: string; code?: string } | null)
 }
 
 /** Short-lived signed URL for a private storage object, in either bucket. */
+/**
+ * Smallest blob that can contain actual speech, in bytes.
+ *
+ * CALIBRATED AGAINST REAL COLLECTED DATA, not guessed. A WebM/Opus container
+ * header with zero audio frames is exactly 110 bytes, and 18 such files reached
+ * the database looking like normal answers -- a valid file containing no sound.
+ * Checking `size > 0` does not catch them.
+ *
+ * In 799 real recordings the structurally-empty ones cluster at 0, 110, 310 and
+ * 644 bytes, while the smallest blob that carries recognisable speech is 1262
+ * bytes. 800 sits in that gap with room on both sides.
+ *
+ * Deliberately an ABSOLUTE floor rather than a bytes-per-millisecond ratio. A
+ * ratio rule would also reject genuine quiet takes (one real 1.9 s recording is
+ * only 1.17 B/ms), and a false rejection is worse than it sounds: the child
+ * cannot advance until the recorder produces something acceptable, so an
+ * over-strict rule traps them on the item. The floor is wide enough that only
+ * structurally empty files fall below it.
+ */
+export const MIN_RECORDING_BYTES = 800;
+
 export async function signedUrl(
   bucket: string,
   path: string,

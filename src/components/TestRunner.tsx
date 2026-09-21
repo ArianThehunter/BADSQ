@@ -16,7 +16,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { supabase, startSession } from '../lib/supabaseClient';
-import { uploadParticipantAudio, signedItemAudioUrl } from '../lib/media';
+import { uploadParticipantAudio, signedItemAudioUrl, MIN_RECORDING_BYTES } from '../lib/media';
 import {
   loadDraft,
   saveDraft,
@@ -150,6 +150,7 @@ function emptyResponseDraft(item: PublicItem): ResponseDraft {
     selectionChangeCount: 0,
     clientTimeOriginMs: typeof performance !== 'undefined' ? performance.timeOrigin : null,
     hasAnswered: false,
+    skipped: false,
   };
 }
 
@@ -267,6 +268,8 @@ export default function TestRunner() {
   const [isOnline, setIsOnline] = useState(() => navigator.onLine !== false);
   /** Audio upload progress during submit, so a 17-file upload is not a blank wait. */
   const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(null);
+  /** In-flight guard for submit. See the note in handleSubmit. */
+  const submittingRef = useRef(false);
   useEffect(() => {
     const goOnline = () => setIsOnline(true);
     const goOffline = () => setIsOnline(false);
@@ -776,8 +779,47 @@ export default function TestRunner() {
   }
 
   // ------------------------------------------------------------- submit
+  /**
+   * Did this session actually reach the server, despite the client seeing an
+   * error?
+   *
+   * A commit whose REPLY was lost -- routine on a flaky mobile link, and most
+   * likely immediately after seventeen uploads -- is indistinguishable from a
+   * failure at the client. It must not be treated as one: submit_session()
+   * requires status 'in_progress', so every retry throws the same generic
+   * error, and the storage policy refuses re-uploads on a completed session.
+   * Without this check the child sits on the recovery screen being told not to
+   * clear their browser data until it succeeds, and it never can.
+   *
+   * RLS lets a participant read their own session row (sessions_select allows
+   * auth_uid = auth.uid()), so this needs no new privilege.
+   */
+  async function sessionAlreadySubmitted(sessionId: string): Promise<boolean> {
+    try {
+      const { data, error } = await supabase
+        .from('sessions')
+        .select('status')
+        .eq('id', sessionId)
+        .maybeSingle();
+      if (error || !data) return false;
+      return data.status === 'completed';
+    } catch {
+      // Offline, or the probe itself failed. Fall through to the error screen;
+      // the next retry will probe again.
+      return false;
+    }
+  }
+
   async function handleSubmit() {
     if (!draftRef.current) return;
+    // `disabled` on a button is an affordance, not a guarantee -- the same
+    // reasoning that produced advancedRef for Next. A double entry starts two
+    // upload batches and two RPCs; the loser rolls back on the
+    // anonymized_code unique index and the child is shown an error for a
+    // session that in fact succeeded.
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    const sessionId = draftRef.current.sessionId;
     setPhase('submitting');
     setError(null);
     try {
@@ -804,10 +846,11 @@ export default function TestRunner() {
         const r = d.responses[item.id];
         if (!r) continue;
 
-        // Collected here, uploaded concurrently after the loop.
-        // size > 0: never upload an empty recording. Last line of defence —
-        // the gate above should already have refused it.
-        if (r.audioBlob && r.audioBlob.size > 0 && r.audioMimeType) {
+        // Collected here, uploaded concurrently after the loop. The size floor
+        // is the last line of defence — hasRealAnswer should already have
+        // refused anything below it — and it is a floor rather than `> 0`
+        // because a container header with no audio frames is 110 bytes.
+        if (r.audioBlob && r.audioBlob.size >= MIN_RECORDING_BYTES && r.audioMimeType) {
           uploads.push({
             payloadIndex: responsesPayload.length,
             blob: r.audioBlob,
@@ -890,9 +933,18 @@ export default function TestRunner() {
       await clearDraft();
       setPhase('complete');
     } catch (e) {
-      // Deliberately do NOT clear the draft on failure -- see module doc.
+      // Before reporting failure, ask whether the session actually landed. A
+      // lost reply after a successful commit is otherwise a permanent trap.
+      if (await sessionAlreadySubmitted(sessionId)) {
+        await clearDraft();
+        setPhase('complete');
+        return;
+      }
+      // Deliberately do NOT clear the draft on a real failure -- see module doc.
       setError(errorMessage(e));
       setPhase('submit-error');
+    } finally {
+      submittingRef.current = false;
     }
   }
 
@@ -903,7 +955,34 @@ export default function TestRunner() {
   if (phase === 'loading') {
     return (
       <main className="runner-shell">
-        {error ? <p className="error">Could not load the test: {error}</p> : <p className="muted">Loading…</p>}
+        {error ? (
+          // A failed item-bank load or start_session() used to leave a dead
+          // English sentence and no control at all: the child had to know to
+          // reload the page, and every minute spent not knowing ate into the
+          // 3-minute draft window. The retry is in Bangla and is the only
+          // thing on screen.
+          <div className="tr-card">
+            <h1 lang="bn">পরীক্ষা চালু করা যায়নি</h1>
+            <p lang="bn">
+              ইন্টারনেট সংযোগ দেখে নাও, তারপর নিচের বোতামে চাপ দাও।
+            </p>
+            <button
+              type="button"
+              className="big-choice-button primary"
+              onPointerDown={() => window.location.reload()}
+              onClick={onKeyboardActivate(() => window.location.reload())}
+            >
+              আবার চেষ্টা করো
+            </button>
+            <p className="muted small" lang="en">
+              Could not load the test: {error}. Tell your teacher if this keeps happening.
+            </p>
+          </div>
+        ) : (
+          <p className="muted" lang="bn">
+            অপেক্ষা করো…
+          </p>
+        )}
       </main>
     );
   }
@@ -1520,6 +1599,8 @@ function ItemScreen({
    * permanently un-answerable (the gate never opens), so a supervising
    * researcher has to be able to see WHY without opening a console. */
   const [audioFailures, setAudioFailures] = useState<string[]>([]);
+  /** Two-step arming for the supervisor skip below. */
+  const [skipArmed, setSkipArmed] = useState(false);
 
   // The relevant "stimulus end" anchor is the stimulus audio if the item has
   // one, otherwise the instruction audio itself (see design doc section 2).
@@ -1804,7 +1885,7 @@ function ItemScreen({
    * plausible duration_ms. Eight such recordings reached the database across
    * six participants before this guard existed.
    */
-  const canAdvance = response.hasAnswered && hasRealAnswer(response) && !recording;
+  const canAdvance = (response.skipped || (response.hasAnswered && hasRealAnswer(response))) && !recording;
 
   // Demo items (item_code ending ".0" -- see isDemoItem) get an immediate
   // right/wrong reveal before advancing -- real items never do, and never
@@ -1920,6 +2001,60 @@ function ItemScreen({
               </li>
             ))}
           </ul>
+
+          {/* SUPERVISOR ESCAPE.
+              Without it, an item whose audio will not play ends the session:
+              the response area never unlocks, Next never enables, and since
+              advancing is the only route the remaining ~40 minutes are
+              unreachable — with nothing stored server-side, so the whole
+              sitting is lost rather than one item.
+
+              Deliberately reachable ONLY from inside this banner, which only
+              renders after playback has actually failed and the retry budget
+              is spent. A child cannot use it to skip an item they merely find
+              hard. Two steps, because a single tap on a screen a frustrated
+              child is already poking at is not a decision.
+
+              No anchors are written: the stimulus genuinely never played, so
+              the row submits with null timings and null answer, which is the
+              honest record of what happened. */}
+          {response.skipped ? (
+            <p className="small" lang="bn">
+              এই প্রশ্নটি বাদ দেওয়া হয়েছে। "পরবর্তী" বোতামে চাপ দাও।
+            </p>
+          ) : skipArmed ? (
+            <div>
+              <p className="small">
+                Researcher: this records the item as presented but unanswered and lets the
+                participant continue. It cannot be undone in this session.
+              </p>
+              <button
+                type="button"
+                className="replay-button primary"
+                onPointerDown={() => onPatch({ skipped: true })}
+                onClick={onKeyboardActivate(() => onPatch({ skipped: true }))}
+              >
+                Skip this item and continue
+              </button>{' '}
+              <button
+                type="button"
+                className="replay-button"
+                onPointerDown={() => setSkipArmed(false)}
+                onClick={onKeyboardActivate(() => setSkipArmed(false))}
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="replay-button"
+              onPointerDown={() => setSkipArmed(true)}
+              onClick={onKeyboardActivate(() => setSkipArmed(true))}
+            >
+              Researcher: skip this item…
+            </button>
+          )}
         </div>
       )}
 

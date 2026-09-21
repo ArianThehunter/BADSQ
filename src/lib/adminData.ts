@@ -22,6 +22,29 @@ function fail(context: string, error: { message: string; code?: string } | null)
   throw new Error(`${context}: ${error?.code ? `${error.code} ` : ''}${error?.message ?? 'unknown error'}`);
 }
 
+/**
+ * PostgREST's default row cap per request.
+ *
+ * A plain `.select()` past this SILENTLY TRUNCATES rather than erroring, which
+ * is the worst possible failure for a work queue: it just stops showing work.
+ * At 17 recordings per participant the rating queue reaches 1000 rows at about
+ * 59 participants, so every list that can grow with the dataset pages.
+ */
+const PAGE_SIZE = 1000;
+
+/**
+ * Thrown when a rating write did not apply because the recording had changed
+ * since the rater was shown it — almost always a second researcher having
+ * rated it first. Distinct from a transport failure so the UI can tell the
+ * rater what actually happened and refresh, rather than reporting an error.
+ */
+export class RatingConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RatingConflictError';
+  }
+}
+
 // ---------------------------------------------------------------- rating queue
 
 /** A reviewer's judgment on one recording. NULL/absent = not yet reviewed,
@@ -99,18 +122,31 @@ export function listRatingQueue(includeRated: boolean): Promise<RatingQueueRow[]
  * recordings panel (`participantId`).
  */
 export async function listRecordings(filter: RecordingFilter = {}): Promise<RatingQueueRow[]> {
-  let query = supabase.from('rating_queue_v1').select('*').order('uploaded_at', { ascending: true });
+  // PAGED. This was a single unbounded select; past PostgREST's 1000-row cap it
+  // would have silently stopped showing recordings rather than erroring, and at
+  // 17 per participant that arrives at roughly 59 participants.
+  const rows: RatingQueueViewRow[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    let query = supabase
+      .from('rating_queue_v1')
+      .select('*')
+      .order('uploaded_at', { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
 
-  if (filter.participantId) {
-    query = query.eq('participant_id', filter.participantId);
-  } else if (!filter.includeRated) {
-    query = query.eq('rating_status', 'pending');
+    if (filter.participantId) {
+      query = query.eq('participant_id', filter.participantId);
+    } else if (!filter.includeRated) {
+      query = query.eq('rating_status', 'pending');
+    }
+
+    const { data, error } = await query;
+    if (error) fail('Could not load the rating queue', error);
+    if (!data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < PAGE_SIZE) break;
   }
 
-  const { data, error } = await query;
-  if (error) fail('Could not load the rating queue', error);
-
-  return (data ?? []).map(toRatingQueueRow);
+  return rows.map(toRatingQueueRow);
 }
 
 export function signedRatingAudioUrl(storagePath: string): Promise<string> {
@@ -122,15 +158,15 @@ export function signedRatingAudioUrl(storagePath: string): Promise<string> {
  * touches `responses.is_correct` — see submitPrimaryRating's doc comment for
  * why that stays NULL regardless of anything set here.
  */
-export async function saveRecordingNotes(audioId: string, notes: string, raterId: string): Promise<void> {
+export async function saveRecordingNotes(audioId: string, notes: string): Promise<void> {
+  // WRITES ONLY THE NOTE. It used to also stamp primary_rater_id and set
+  // rating_status = 'rated', which meant that adding a note to a recording
+  // somebody ELSE had rated silently reassigned authorship of their verdict:
+  // the verdict stayed theirs, the attribution became yours, and nothing
+  // recorded the change. A note is an annotation, not a judgement.
   const { error } = await supabase
     .from('audio_recordings')
-    .update({
-      notes: notes.trim() || null,
-      primary_rater_id: raterId,
-      primary_rated_at: new Date().toISOString(),
-      rating_status: 'rated',
-    })
+    .update({ notes: notes.trim() || null })
     .eq('id', audioId);
   if (error) fail('Could not save the note', error);
 }
@@ -152,8 +188,14 @@ export async function submitAudioVerdict(
   audioId: string,
   verdict: AudioVerdict,
   raterId: string,
+  /**
+   * What the rater was SHOWN as the current verdict — null for an unrated
+   * recording. The write only applies if that is still true, which turns a
+   * silent cross-researcher overwrite into a visible, resolvable conflict.
+   */
+  expectedCurrentVerdict: AudioVerdict | null,
 ): Promise<void> {
-  const { error } = await supabase
+  let query = supabase
     .from('audio_recordings')
     .update({
       primary_verdict: verdict,
@@ -167,7 +209,24 @@ export async function submitAudioVerdict(
       rating_status: 'rated',
     })
     .eq('id', audioId);
+
+  // Optimistic concurrency. `.is(null)` for a first rating, `.eq(expected)` for
+  // a deliberate revision: either way the row must still look the way the rater
+  // was shown it. Without this the UPDATE was unconditional, and rater B —
+  // whose queue predated A's write — silently replaced A's verdict and A's
+  // authorship with no error and no trace.
+  query =
+    expectedCurrentVerdict === null
+      ? query.is('primary_verdict', null)
+      : query.eq('primary_verdict', expectedCurrentVerdict);
+
+  const { data, error } = await query.select('id');
   if (error) fail('Could not save the verdict', error);
+  if (!data || data.length === 0) {
+    throw new RatingConflictError(
+      'Another researcher rated this recording while it was open. Nothing was overwritten — refresh to see their verdict.',
+    );
+  }
 }
 
 /**
@@ -244,7 +303,7 @@ export async function submitSecondVerdict(
   verdict: AudioVerdict,
   raterId: string,
 ): Promise<void> {
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from('audio_recordings')
     .update({
       secondary_verdict: verdict,
@@ -252,8 +311,18 @@ export async function submitSecondVerdict(
       secondary_rater_id: raterId,
       secondary_rated_at: new Date().toISOString(),
     })
-    .eq('id', audioId);
+    .eq('id', audioId)
+    // A second rating is by definition the first one in its pass — the queue
+    // only offers recordings where secondary_verdict is null. Guarding on that
+    // stops two second-raters racing, which was last-write-wins as well.
+    .is('secondary_verdict', null)
+    .select('id');
   if (error) fail('Could not save the second rating', error);
+  if (!data || data.length === 0) {
+    throw new RatingConflictError(
+      'Another researcher second-rated this recording while it was open. Nothing was overwritten — refresh the queue.',
+    );
+  }
 }
 
 /**
@@ -299,12 +368,27 @@ export async function getRetentionSummary(): Promise<RetentionSummary> {
   const now = new Date();
   const soon = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString();
 
-  const { data, error } = await supabase
-    .from('audio_recordings')
-    .select('scheduled_deletion_at, deleted_at, primary_verdict, secondary_verdict, is_reliability_subsample');
-  if (error) fail('Could not load retention status', error);
-
-  const rows = data ?? [];
+  // PAGED. Unbounded, this silently truncated at 1000 rows and UNDER-reported
+  // how much audio was approaching its 90-day destruction date — the one
+  // number here whose failure is irreversible, since the rating is the only
+  // thing that outlives the file.
+  const rows: {
+    scheduled_deletion_at: string | null;
+    deleted_at: string | null;
+    primary_verdict: string | null;
+    secondary_verdict: string | null;
+    is_reliability_subsample: boolean;
+  }[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from('audio_recordings')
+      .select('scheduled_deletion_at, deleted_at, primary_verdict, secondary_verdict, is_reliability_subsample')
+      .range(from, from + PAGE_SIZE - 1);
+    if (error) fail('Could not load retention status', error);
+    if (!data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < PAGE_SIZE) break;
+  }
   const live = rows.filter((r) => r.deleted_at == null);
   const dueSoonRows = live.filter(
     (r) => r.scheduled_deletion_at != null && r.scheduled_deletion_at <= soon,

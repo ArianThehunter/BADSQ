@@ -53,8 +53,39 @@ export default function FlashJudgment({
       return;
     }
     setRevealed(false);
-    const timer = setTimeout(() => setRevealed(true), FLASH_EXPOSURE_MS);
-    return () => clearTimeout(timer);
+
+    // The exposure is counted in VISIBLE time, not wall-clock time. A plain
+    // setTimeout keeps running while the phone is locked or the tab is in the
+    // background, so a child interrupted mid-exposure came back to a word that
+    // had already gone -- and answered blind, producing a response
+    // indistinguishable from a genuine failed judgment. 1500 ms is a
+    // psychophysical parameter; it only means anything if the word was on a
+    // screen someone could see.
+    let remainingMs = FLASH_EXPOSURE_MS;
+    let armedAt = 0;
+    let timer: number | undefined;
+
+    const arm = () => {
+      armedAt = performance.now();
+      timer = window.setTimeout(() => setRevealed(true), remainingMs);
+    };
+    const disarm = () => {
+      if (timer === undefined) return;
+      window.clearTimeout(timer);
+      timer = undefined;
+      remainingMs -= performance.now() - armedAt;
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) disarm();
+      else if (remainingMs > 0 && timer === undefined) arm();
+    };
+
+    if (!document.hidden) arm();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [item.id, disabled]);
 
   // Still gated: nothing shown yet, so the exposure hasn't been spent.

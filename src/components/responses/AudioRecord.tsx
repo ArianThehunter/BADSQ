@@ -14,11 +14,25 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, PointerEvent } from 'react';
-import { pickSupportedAudioMimeType } from '../../lib/media';
+import { pickSupportedAudioMimeType, MIN_RECORDING_BYTES } from '../../lib/media';
 import type { AudioProps } from './types';
 import { isKeyboardClick } from './types';
 
 type Phase = 'idle' | 'requesting' | 'recording' | 'recorded' | 'error';
+
+/**
+ * Shortest take that Stop will honour.
+ *
+ * Record and Stop occupied the same JSX position with no `key`, so React reused
+ * one DOM node across the phase flip and the trailing `click` from the tap that
+ * STARTED a take could be delivered to the stop handler -- guarded only by
+ * `detail === 0`, which is not reliable for touch on Android WebViews. The 31 ms
+ * and 117 ms takes in the collected data are that signature. Distinct keys below
+ * fix the cause; this makes any other path to the same result (a double-tap, a
+ * ghost touch on a cracked digitizer) harmless. 300 ms is far below a real
+ * spoken answer and imperceptible to a child pressing Stop deliberately.
+ */
+const MIN_TAKE_MS = 300;
 
 export default function AudioRecord({
   disabled,
@@ -52,6 +66,24 @@ export default function AudioRecord({
     setPreviewUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [blob]);
+
+  /**
+   * False once this component has unmounted.
+   *
+   * getUserMedia() is awaited, and Next stays pressable during that await on the
+   * re-record path (a previous blob already satisfies canAdvance). Without this
+   * check the promise resolves on a dead component: the stream is assigned, a
+   * recorder is started, and nothing ever stops it -- the microphone stays live
+   * for the rest of the test, which on low-end Android degrades or blocks the
+   * next AUDIO_RECORD item.
+   */
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -117,6 +149,12 @@ export default function AudioRecord({
         }
         throw mediaErr;
       }
+      if (!mountedRef.current) {
+        // Advanced while the permission prompt was open. Release the device
+        // immediately; otherwise the mic stays live for the rest of the test.
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       streamRef.current = stream;
       const recorder = new MediaRecorder(stream, { mimeType: type });
       chunksRef.current = [];
@@ -128,13 +166,18 @@ export default function AudioRecord({
         const finalBlob = new Blob(chunksRef.current, { type });
         streamRef.current?.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
-        // An empty blob is not an answer. Handing it upstream is what let a
-        // silent file pass the answered-gate, upload, and reach a rater as an
-        // unplayable recording. Surface it as a failed take instead, so the
-        // participant simply records again.
-        if (finalBlob.size === 0) {
+        if (!mountedRef.current) return;
+        // A file that is only a container header is not an answer, and `size > 0`
+        // does not catch it: a WebM/Opus header carrying zero audio frames is
+        // exactly 110 bytes, and 18 such files reached the database looking like
+        // normal recordings. Two independent signals are checked -- no delivered
+        // chunk at all, and a blob below the calibrated floor.
+        if (chunksRef.current.length === 0 || finalBlob.size < MIN_RECORDING_BYTES) {
           setPhase('error');
-          setError('রেকর্ডিং সংরক্ষণ করা যায়নি। আবার রেকর্ড করো। (The recording was empty — please record again.)');
+          setError(
+            'তোমার কথা রেকর্ড হয়নি। আবার রেকর্ড করো, এবার একটু জোরে বলো। ' +
+              '(No sound was captured — please record again.)',
+          );
           return;
         }
         setPhase('recorded');
@@ -154,6 +197,7 @@ export default function AudioRecord({
   }
 
   function stopRecording() {
+    if (performance.now() - startedAtRef.current < MIN_TAKE_MS) return;
     recorderRef.current?.stop();
   }
 
@@ -191,8 +235,15 @@ export default function AudioRecord({
 
   return (
     <div className="audio-record">
+      {/* The `key` on each branch is load-bearing, not tidiness. Without it
+          React sees one <button> in one position and REUSES the DOM node when
+          the phase flips, so the trailing `click` from the tap that started a
+          take lands on the stop handler of the same physical element. Distinct
+          keys force a real unmount/mount, and the browser drops the pending
+          click with the node it belonged to. */}
       {phase === 'idle' || phase === 'requesting' ? (
         <button
+          key="record"
           type="button"
           className="record-button"
           disabled={disabled || audioBusy || phase === 'requesting'}
@@ -212,6 +263,7 @@ export default function AudioRecord({
         </button>
       ) : phase === 'recording' ? (
         <button
+          key="stop"
           type="button"
           className="record-button recording"
           onPointerDown={stopRecording}

@@ -25,6 +25,8 @@
  * would not survive a battery's worth of recordings.
  */
 
+import { MIN_RECORDING_BYTES } from './media';
+
 const DB_NAME = 'badsq-draft';
 const DB_VERSION = 1;
 const STORE = 'draft';
@@ -69,6 +71,19 @@ export type ResponseDraft = {
   clientTimeOriginMs: number | null;
   /** Set on first interaction; timing/modality fields freeze after this. */
   hasAnswered: boolean;
+  /**
+   * Released past this item by a supervisor because its audio could not be
+   * played at all.
+   *
+   * Draft-only — there is no `is_skipped` column, and none is needed: a skipped
+   * item still submits a response row, and that row carries no option key, no
+   * typed value and no recording. Every genuinely answered response has at
+   * least one of the three, so "all three null" already identifies a skipped
+   * item unambiguously in the export, alongside a non-zero technical_retry_count
+   * and the item's own audio-failure history. Encoding it this way avoids
+   * altering submit_session() in the middle of live data collection.
+   */
+  skipped: boolean;
 };
 
 /** Background info + consent-replication answers -- collected before the test
@@ -294,10 +309,12 @@ export function newEmptyDraft(sessionId: string, assignedCode: string): LocalDra
  * disagree about what counts as answered.
  */
 export function hasRealAnswer(r: ResponseDraft): boolean {
-  // `!== null` alone was not enough: a zero-length Blob is not null, so a
-  // recording that produced no audio at all still satisfied the gate, advanced
-  // the participant, uploaded, and reached a rater as a silent file.
-  if (r.audioBlob !== null && r.audioBlob.size > 0) return true;
+  // `!== null` was not enough: a zero-length Blob is not null. Nor was
+  // `size > 0`: a WebM/Opus container header with no audio frames is 110 bytes
+  // and passed both, advancing the participant and reaching a rater as a silent
+  // file. MIN_RECORDING_BYTES is calibrated against real collected data -- see
+  // its definition in media.ts.
+  if (r.audioBlob !== null && r.audioBlob.size >= MIN_RECORDING_BYTES) return true;
   if (r.selectedOptionKey !== null && r.selectedOptionKey.trim() !== '') return true;
   if (r.typedValue !== null && r.typedValue.trim() !== '') return true;
   return false;
@@ -306,7 +323,12 @@ export function hasRealAnswer(r: ResponseDraft): boolean {
 export function allAnswered(draft: LocalDraft, itemIds: string[]): boolean {
   return itemIds.every((id) => {
     const r = draft.responses[id];
-    if (!r || !r.hasAnswered) return false;
+    if (!r) return false;
+    // A supervisor-released item has no answer and never will. It must still
+    // satisfy the submit gate, or one unplayable clip strands the whole
+    // session at ready-to-submit with a permanently disabled button.
+    if (r.skipped) return true;
+    if (!r.hasAnswered) return false;
     return hasRealAnswer(r);
   });
 }

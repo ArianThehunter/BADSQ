@@ -22,6 +22,7 @@ import {
   submitSecondVerdict,
   saveRecordingNotes,
   setReliabilitySubsample,
+  RatingConflictError,
   type AudioVerdict,
   type RatingQueueRow,
 } from '../lib/adminData';
@@ -78,14 +79,26 @@ export default function RecordingCard({
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteDraft, setNoteDraft] = useState(row.notes ?? '');
 
+  const [conflict, setConflict] = useState<string | null>(null);
+
   async function run(action: () => Promise<void>) {
     setBusy(true);
     setError(null);
+    setConflict(null);
     try {
       await action();
       await onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      // A conflict is not an error: nothing failed and nothing was lost — a
+      // second researcher simply got there first. It is shown differently, and
+      // the queue is refreshed so this card immediately reflects their verdict
+      // rather than leaving the rater looking at a stale one.
+      if (err instanceof RatingConflictError) {
+        setConflict(err.message);
+        await onChanged();
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -169,7 +182,9 @@ export default function RecordingCard({
                     void run(() =>
                       blind
                         ? submitSecondVerdict(row.audioId, v.value, raterId)
-                        : submitAudioVerdict(row.audioId, v.value, raterId),
+                        : // row.verdict is what this card is displaying; the write
+                          // only applies if that is still the stored value.
+                          submitAudioVerdict(row.audioId, v.value, raterId, row.verdict),
                     )
                   }
                 >
@@ -225,7 +240,7 @@ export default function RecordingCard({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void run(() => saveRecordingNotes(row.audioId, noteDraft, raterId))}
+                onClick={() => void run(() => saveRecordingNotes(row.audioId, noteDraft))}
               >
                 Save note
               </button>
@@ -239,6 +254,7 @@ export default function RecordingCard({
         </p>
       )}
 
+      {conflict && <div className="notice notice-warn small">{conflict}</div>}
       {error && <p className="error small">{error}</p>}
     </div>
   );

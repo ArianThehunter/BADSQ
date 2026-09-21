@@ -52,6 +52,18 @@ export default function RatingQueue({ profile }: { profile: ResearcherProfile })
     void load();
   }, [load]);
 
+  // Two researchers work this queue at once, and it was previously fetched only
+  // on mount — so a rater who left the tab for an hour came back to an
+  // authoritative-looking list that was an hour stale, and would re-rate work
+  // their colleague had already done. Refetching on focus is the cheapest
+  // approximation of a shared view; the conditional writes in adminData are
+  // what make the remaining overlap safe rather than silent.
+  useEffect(() => {
+    const onFocus = () => void load();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [load]);
+
   const subdomains = useMemo(() => {
     const set = new Set<string>();
     for (const r of rows ?? []) if (r.subdomain) set.add(r.subdomain);
