@@ -293,6 +293,15 @@ button.danger-armed:hover:not(:disabled) {
   background: #8f1e18;
 }
 
+/* 0-byte recordings. Same red as the delete control: both mean "a human needs
+   to look at this", and inventing a second warning colour would dilute it. */
+.rec-empty-pill {
+  margin-left: 0.35rem;
+  color: #b3261e;
+  background: #fdf2f1;
+  border-color: #b3261e;
+}
+
 /* Separated from the recordings above it so the destructive control is never
    the thing a mis-aimed click lands on. */
 .delete-zone {

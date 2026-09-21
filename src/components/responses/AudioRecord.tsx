@@ -55,6 +55,19 @@ export default function AudioRecord({
 
   useEffect(() => {
     return () => {
+      // Stop the RECORDER before the tracks. Stopping only the tracks kills the
+      // source out from under a recorder that has never been asked to flush,
+      // and because start() is called with a timeslice below there may still be
+      // an unsent tail. MediaRecorder.stop() delivers it; killing the stream
+      // first does not. This is the teardown that produced 0-byte uploads.
+      const rec = recorderRef.current;
+      if (rec && rec.state !== 'inactive') {
+        try {
+          rec.stop();
+        } catch {
+          // Already inactive, or the stream died first — nothing to flush.
+        }
+      }
       streamRef.current?.getTracks().forEach((t) => t.stop());
     };
   }, []);
@@ -115,12 +128,24 @@ export default function AudioRecord({
         const finalBlob = new Blob(chunksRef.current, { type });
         streamRef.current?.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
+        // An empty blob is not an answer. Handing it upstream is what let a
+        // silent file pass the answered-gate, upload, and reach a rater as an
+        // unplayable recording. Surface it as a failed take instead, so the
+        // participant simply records again.
+        if (finalBlob.size === 0) {
+          setPhase('error');
+          setError('রেকর্ডিং সংরক্ষণ করা যায়নি। আবার রেকর্ড করো। (The recording was empty — please record again.)');
+          return;
+        }
         setPhase('recorded');
         onRecorded(finalBlob, type, durationMs);
       };
       recorderRef.current = recorder;
       startedAtRef.current = performance.now();
-      recorder.start();
+      // Timeslice, so audio is delivered every second instead of only on
+      // stop(). If the page is torn down mid-take, whatever has already been
+      // delivered survives rather than the whole take being lost.
+      recorder.start(1000);
       setPhase('recording');
     } catch (err) {
       setPhase('error');

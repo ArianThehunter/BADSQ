@@ -132,11 +132,21 @@ export default function RecordingCard({
         </p>
       )}
 
+      {/* A 0-byte upload plays as silence with no error, so a rater has no way
+          to tell it apart from a child who said nothing — or from their own
+          speakers being off. Say so plainly instead. */}
+      {row.fileSizeBytes === 0 && (
+        <div className="notice notice-error small">
+          This file is empty (0 bytes) — no audio was captured. Nothing will play. Rate it
+          <strong> unclear</strong>.
+        </div>
+      )}
+
       <div className="rec-audio">
         {audioUrl ? (
           <audio controls autoPlay src={audioUrl} />
         ) : (
-          <button type="button" onClick={() => void loadAndPlay()}>
+          <button type="button" onClick={() => void loadAndPlay()} disabled={row.fileSizeBytes === 0}>
             ▶ Play recording
           </button>
         )}

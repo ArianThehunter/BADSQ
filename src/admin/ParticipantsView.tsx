@@ -186,6 +186,9 @@ export default function ParticipantsView({ profile }: { profile: ResearcherProfi
                             {p.recordingsPending > 0 && (
                               <span className="pill rec-pending-pill">{p.recordingsPending} to review</span>
                             )}
+                            {p.recordingsEmpty > 0 && (
+                              <span className="pill rec-empty-pill">{p.recordingsEmpty} empty</span>
+                            )}
                           </>
                         )}
                       </td>

@@ -15,16 +15,11 @@
  */
 
 import { supabase } from './supabaseClient';
+import type { Database } from '../types/database.types';
 import { signedUrl, AUDIO_BUCKET } from './media';
 
 function fail(context: string, error: { message: string; code?: string } | null): never {
   throw new Error(`${context}: ${error?.code ? `${error.code} ` : ''}${error?.message ?? 'unknown error'}`);
-}
-
-function indexBy<T, K extends string | number>(rows: T[], key: (row: T) => K): Map<K, T> {
-  const map = new Map<K, T>();
-  for (const row of rows) map.set(key(row), row);
-  return map;
 }
 
 // ---------------------------------------------------------------- rating queue
@@ -39,6 +34,9 @@ export type RatingQueueRow = {
   storagePath: string;
   mimeType: string | null;
   durationMs: number | null;
+  /** 0 means the take produced no audio at all — the file is silent. Surfaced
+   *  so a rater sees an empty recording for what it is. */
+  fileSizeBytes: number | null;
   ratingStatus: string;
   isReliabilitySubsample: boolean;
   notes: string | null;
@@ -62,23 +60,31 @@ export type RecordingFilter = {
   participantId?: string;
 };
 
-/** Every response id belonging to one participant, across their session(s). */
-async function responseIdsForParticipant(participantId: string): Promise<string[]> {
-  const { data: sessions, error: sessErr } = await supabase
-    .from('sessions')
-    .select('id')
-    .eq('participant_id', participantId);
-  if (sessErr) fail('Could not load sessions for the participant', sessErr);
+type RatingQueueViewRow = Database['public']['Views']['rating_queue_v1']['Row'];
 
-  const sessionIds = (sessions ?? []).map((s) => s.id);
-  if (sessionIds.length === 0) return [];
-
-  const { data: responses, error: respErr } = await supabase
-    .from('responses')
-    .select('id')
-    .in('session_id', sessionIds);
-  if (respErr) fail('Could not load responses for the participant', respErr);
-  return (responses ?? []).map((r) => r.id);
+function toRatingQueueRow(r: RatingQueueViewRow): RatingQueueRow {
+  return {
+    audioId: r.audio_id,
+    responseId: r.response_id,
+    storagePath: r.storage_path,
+    mimeType: r.mime_type,
+    durationMs: r.duration_ms,
+    fileSizeBytes: r.file_size_bytes,
+    ratingStatus: r.rating_status,
+    isReliabilitySubsample: r.is_reliability_subsample,
+    notes: r.notes,
+    verdict: (r.primary_verdict as AudioVerdict | null) ?? null,
+    primaryRating: r.primary_rating,
+    itemCode: r.item_code,
+    stimulusText: r.stimulus_text,
+    correctAnswer: r.correct_answer,
+    domain: r.domain,
+    subdomain: r.subdomain,
+    participantId: r.participant_id,
+    anonymizedCode: r.anonymized_code,
+    classGrade: r.class_grade,
+    uploadedAt: r.uploaded_at,
+  };
 }
 
 /** Thin wrapper kept for the Rating Queue's own call site. */
@@ -93,84 +99,18 @@ export function listRatingQueue(includeRated: boolean): Promise<RatingQueueRow[]
  * recordings panel (`participantId`).
  */
 export async function listRecordings(filter: RecordingFilter = {}): Promise<RatingQueueRow[]> {
-  let query = supabase
-    .from('audio_recordings')
-    .select(
-      'id, response_id, storage_path, mime_type, duration_ms, rating_status, is_reliability_subsample, notes, primary_rating, primary_verdict, uploaded_at',
-    )
-    .order('uploaded_at', { ascending: true });
+  let query = supabase.from('rating_queue_v1').select('*').order('uploaded_at', { ascending: true });
 
   if (filter.participantId) {
-    const ids = await responseIdsForParticipant(filter.participantId);
-    if (ids.length === 0) return [];
-    query = query.in('response_id', ids);
+    query = query.eq('participant_id', filter.participantId);
   } else if (!filter.includeRated) {
     query = query.eq('rating_status', 'pending');
   }
 
-  const { data: recordings, error } = await query;
+  const { data, error } = await query;
   if (error) fail('Could not load the rating queue', error);
-  if (!recordings || recordings.length === 0) return [];
 
-  const responseIds = [...new Set(recordings.map((r) => r.response_id))];
-  const { data: responses, error: respErr } = await supabase
-    .from('responses')
-    .select('id, session_id, item_id')
-    .in('id', responseIds);
-  if (respErr) fail('Could not load responses for the rating queue', respErr);
-
-  const itemIds = [...new Set((responses ?? []).map((r) => r.item_id))];
-  const sessionIds = [...new Set((responses ?? []).map((r) => r.session_id))];
-
-  const [{ data: items, error: itemErr }, { data: sessions, error: sessErr }] = await Promise.all([
-    supabase
-      .from('items')
-      .select('id, item_code, stimulus_text, correct_answer, domain, subdomain')
-      .in('id', itemIds),
-    supabase.from('sessions').select('id, participant_id').in('id', sessionIds),
-  ]);
-  if (itemErr) fail('Could not load items for the rating queue', itemErr);
-  if (sessErr) fail('Could not load sessions for the rating queue', sessErr);
-
-  const participantIds = [...new Set((sessions ?? []).map((s) => s.participant_id).filter((v): v is string => !!v))];
-  const { data: participants, error: partErr } =
-    participantIds.length > 0
-      ? await supabase.from('participants').select('id, anonymized_code, class_grade').in('id', participantIds)
-      : { data: [], error: null };
-  if (partErr) fail('Could not load participants for the rating queue', partErr);
-
-  const responseById = indexBy(responses ?? [], (r) => r.id);
-  const itemById = indexBy(items ?? [], (i) => i.id);
-  const sessionById = indexBy(sessions ?? [], (s) => s.id);
-  const participantById = indexBy(participants ?? [], (p) => p.id);
-
-  return recordings.map((r) => {
-    const response = responseById.get(r.response_id);
-    const item = response ? itemById.get(response.item_id) : undefined;
-    const session = response ? sessionById.get(response.session_id) : undefined;
-    const participant = session?.participant_id ? participantById.get(session.participant_id) : undefined;
-    return {
-      audioId: r.id,
-      responseId: r.response_id,
-      storagePath: r.storage_path,
-      mimeType: r.mime_type,
-      durationMs: r.duration_ms,
-      ratingStatus: r.rating_status,
-      isReliabilitySubsample: r.is_reliability_subsample,
-      notes: r.notes,
-      verdict: (r.primary_verdict as AudioVerdict | null) ?? null,
-      primaryRating: r.primary_rating,
-      itemCode: item?.item_code ?? '(unknown item)',
-      stimulusText: item?.stimulus_text ?? null,
-      correctAnswer: item?.correct_answer ?? null,
-      domain: item?.domain ?? '?',
-      subdomain: item?.subdomain ?? null,
-      participantId: session?.participant_id ?? null,
-      anonymizedCode: participant?.anonymized_code ?? null,
-      classGrade: participant?.class_grade ?? null,
-      uploadedAt: r.uploaded_at,
-    };
-  });
+  return (data ?? []).map(toRatingQueueRow);
 }
 
 export function signedRatingAudioUrl(storagePath: string): Promise<string> {
@@ -249,62 +189,48 @@ export async function submitAudioVerdict(
  * blinding is a property of what this query asks for; keep it that way.
  */
 export async function listSecondRatingQueue(raterId: string): Promise<RatingQueueRow[]> {
+  // Reads rating_queue_v1 like the first-pass queue, but with an EXPLICIT
+  // column list rather than '*'. The view exposes primary_verdict, notes and
+  // anonymized_code; selecting them here would hand the second rater exactly
+  // the context the blinding exists to withhold. The blinding remains a
+  // property of what this query asks for -- keep it that way.
   const { data: recordings, error } = await supabase
-    .from('audio_recordings')
-    .select('id, response_id, storage_path, mime_type, duration_ms, rating_status, is_reliability_subsample, uploaded_at')
+    .from('rating_queue_v1')
+    .select(
+      'audio_id, response_id, storage_path, mime_type, duration_ms, file_size_bytes, rating_status, is_reliability_subsample, uploaded_at, item_code, stimulus_text, correct_answer, domain, subdomain',
+    )
     .eq('is_reliability_subsample', true)
     .not('primary_verdict', 'is', null)
     .neq('primary_rater_id', raterId)
     .is('secondary_verdict', null)
     .order('uploaded_at', { ascending: true });
   if (error) fail('Could not load the second-rating queue', error);
-  if (!recordings || recordings.length === 0) return [];
 
-  const responseIds = [...new Set(recordings.map((r) => r.response_id))];
-  const { data: responses, error: respErr } = await supabase
-    .from('responses')
-    .select('id, session_id, item_id')
-    .in('id', responseIds);
-  if (respErr) fail('Could not load responses for the second-rating queue', respErr);
-
-  const itemIds = [...new Set((responses ?? []).map((r) => r.item_id))];
-  const { data: items, error: itemErr } = await supabase
-    .from('items')
-    .select('id, item_code, stimulus_text, correct_answer, domain, subdomain')
-    .in('id', itemIds);
-  if (itemErr) fail('Could not load items for the second-rating queue', itemErr);
-
-  const responseById = indexBy(responses ?? [], (r) => r.id);
-  const itemById = indexBy(items ?? [], (i) => i.id);
-
-  return recordings.map((r) => {
-    const response = responseById.get(r.response_id);
-    const item = response ? itemById.get(response.item_id) : undefined;
-    return {
-      audioId: r.id,
-      responseId: r.response_id,
-      storagePath: r.storage_path,
-      mimeType: r.mime_type,
-      durationMs: r.duration_ms,
-      ratingStatus: r.rating_status,
-      isReliabilitySubsample: r.is_reliability_subsample,
-      // Blinded on purpose -- see the doc comment above.
-      notes: null,
-      verdict: null,
-      primaryRating: null,
-      itemCode: item?.item_code ?? '(unknown item)',
-      stimulusText: item?.stimulus_text ?? null,
-      correctAnswer: item?.correct_answer ?? null,
-      domain: item?.domain ?? '?',
-      subdomain: item?.subdomain ?? null,
-      // Participant identity is not needed to judge a recording and is not
-      // fetched here, keeping the second pass as context-free as possible.
-      participantId: null,
-      anonymizedCode: null,
-      classGrade: null,
-      uploadedAt: r.uploaded_at,
-    };
-  });
+  return (recordings ?? []).map((r) => ({
+    audioId: r.audio_id,
+    responseId: r.response_id,
+    storagePath: r.storage_path,
+    mimeType: r.mime_type,
+    durationMs: r.duration_ms,
+    fileSizeBytes: r.file_size_bytes,
+    ratingStatus: r.rating_status,
+    isReliabilitySubsample: r.is_reliability_subsample,
+    // Blinded on purpose -- see the doc comment above.
+    notes: null,
+    verdict: null,
+    primaryRating: null,
+    itemCode: r.item_code,
+    stimulusText: r.stimulus_text,
+    correctAnswer: r.correct_answer,
+    domain: r.domain,
+    subdomain: r.subdomain,
+    // Participant identity is not needed to judge a recording and is not
+    // selected here, keeping the second pass as context-free as possible.
+    participantId: null,
+    anonymizedCode: null,
+    classGrade: null,
+    uploadedAt: r.uploaded_at,
+  }));
 }
 
 /**
@@ -483,73 +409,35 @@ export type ParticipantRow = {
   /** Audio recordings this participant produced, and how many still need review. */
   recordingCount: number;
   recordingsPending: number;
+  /** Recordings that uploaded as 0 bytes — silent files a rater cannot judge. */
+  recordingsEmpty: number;
 };
 
 export async function listParticipants(): Promise<ParticipantRow[]> {
-  const { data: participants, error } = await supabase
-    .from('participants')
-    .select('id, anonymized_code, class_grade, age_years, gender, created_at')
+  // ONE request against participant_roster_v1 (migration 0029). This was four
+  // chained queries that fetched every response id in the study and sent them
+  // back as an `.in(...)` filter -- 3619 uuids, ~134 kB of URL, rejected with
+  // HTTP 400 long before it reached the database. The counts are now computed
+  // in SQL, so the request size is constant however many participants exist.
+  const { data, error } = await supabase
+    .from('participant_roster_v1')
+    .select('*')
     .order('created_at', { ascending: false });
   if (error) fail('Could not load participants', error);
-  if (!participants || participants.length === 0) return [];
 
-  const ids = participants.map((p) => p.id);
-  const { data: sessions, error: sessErr } = await supabase
-    .from('sessions')
-    .select('id, participant_id, status')
-    .in('participant_id', ids);
-  if (sessErr) fail('Could not load sessions for participants', sessErr);
-
-  const sessionIds = (sessions ?? []).map((s) => s.id);
-  const { data: responses, error: respErr } =
-    sessionIds.length > 0
-      ? await supabase.from('responses').select('id, session_id').in('session_id', sessionIds)
-      : { data: [], error: null };
-  if (respErr) fail('Could not load responses for participants', respErr);
-
-  // Recording counts, so the roster can show who has audio waiting for review.
-  const responseIds = (responses ?? []).map((r) => r.id);
-  const { data: recordings, error: recErr } =
-    responseIds.length > 0
-      ? await supabase.from('audio_recordings').select('response_id, rating_status').in('response_id', responseIds)
-      : { data: [], error: null };
-  if (recErr) fail('Could not load recordings for participants', recErr);
-
-  const sessionByResponse = new Map<string, string>();
-  for (const r of responses ?? []) sessionByResponse.set(r.id, r.session_id);
-
-  const sessionByParticipant = indexBy(sessions ?? [], (s) => s.participant_id as string);
-  const responseCountBySession = new Map<string, number>();
-  for (const r of responses ?? []) {
-    responseCountBySession.set(r.session_id, (responseCountBySession.get(r.session_id) ?? 0) + 1);
-  }
-
-  const recTotalBySession = new Map<string, number>();
-  const recPendingBySession = new Map<string, number>();
-  for (const rec of recordings ?? []) {
-    const sid = sessionByResponse.get(rec.response_id);
-    if (!sid) continue;
-    recTotalBySession.set(sid, (recTotalBySession.get(sid) ?? 0) + 1);
-    if (rec.rating_status === 'pending') {
-      recPendingBySession.set(sid, (recPendingBySession.get(sid) ?? 0) + 1);
-    }
-  }
-
-  return participants.map((p) => {
-    const session = sessionByParticipant.get(p.id);
-    return {
-      id: p.id,
-      anonymizedCode: p.anonymized_code,
-      classGrade: p.class_grade,
-      ageYears: p.age_years,
-      gender: p.gender,
-      createdAt: p.created_at,
-      sessionStatus: session?.status ?? null,
-      responseCount: session ? (responseCountBySession.get(session.id) ?? 0) : 0,
-      recordingCount: session ? (recTotalBySession.get(session.id) ?? 0) : 0,
-      recordingsPending: session ? (recPendingBySession.get(session.id) ?? 0) : 0,
-    };
-  });
+  return (data ?? []).map((p) => ({
+    id: p.id,
+    anonymizedCode: p.anonymized_code,
+    classGrade: p.class_grade,
+    ageYears: p.age_years,
+    gender: p.gender,
+    createdAt: p.created_at,
+    sessionStatus: p.session_status,
+    responseCount: p.response_count,
+    recordingCount: p.recording_count,
+    recordingsPending: p.recordings_pending,
+    recordingsEmpty: p.recordings_empty,
+  }));
 }
 
 export type ParticipantDeletionResult = {

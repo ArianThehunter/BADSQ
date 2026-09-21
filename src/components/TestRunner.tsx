@@ -31,6 +31,7 @@ import {
   type ConsentAnswers,
 } from '../lib/localDraft';
 import { errorMessage, asError } from '../lib/errors';
+import type { Json } from '../types/database.types';
 import type { PublicItem, PublicItemOption, ResponseProps } from './responses/types';
 import { isKeyboardClick } from './responses/types';
 import McqTap from './responses/McqTap';
@@ -264,6 +265,8 @@ export default function TestRunner() {
   // only proves the device has *a* network, not that Supabase is reachable, so
   // it is used to word the advice, never to gate the retry button.
   const [isOnline, setIsOnline] = useState(() => navigator.onLine !== false);
+  /** Audio upload progress during submit, so a 17-file upload is not a blank wait. */
+  const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(null);
   useEffect(() => {
     const goOnline = () => setIsOnline(true);
     const goOffline = () => setIsOnline(false);
@@ -785,7 +788,14 @@ export default function TestRunner() {
         await setAndPersistDraft({ ...draftRef.current, sealedAtMs: Date.now() });
       }
       const d = draftRef.current;
-      const responsesPayload = [];
+      const responsesPayload: Record<string, Json>[] = [];
+      const uploads: {
+        payloadIndex: number;
+        blob: Blob;
+        mimeType: string;
+        durationMs: number | null;
+        responseClientId: string;
+      }[] = [];
       for (const item of items) {
         // Demo/orientation items (item_code ending ".0") are never part of
         // the dataset -- the participant is guided through them by their own
@@ -794,9 +804,17 @@ export default function TestRunner() {
         const r = d.responses[item.id];
         if (!r) continue;
 
-        let audioStoragePath: string | null = null;
-        if (r.audioBlob && r.audioMimeType) {
-          audioStoragePath = await uploadParticipantAudio(d.sessionId, r.responseClientId, r.audioBlob, r.audioMimeType);
+        // Collected here, uploaded concurrently after the loop.
+        // size > 0: never upload an empty recording. Last line of defence —
+        // the gate above should already have refused it.
+        if (r.audioBlob && r.audioBlob.size > 0 && r.audioMimeType) {
+          uploads.push({
+            payloadIndex: responsesPayload.length,
+            blob: r.audioBlob,
+            mimeType: r.audioMimeType,
+            durationMs: r.audioDurationMs,
+            responseClientId: r.responseClientId,
+          });
         }
 
         responsesPayload.push({
@@ -821,15 +839,31 @@ export default function TestRunner() {
           // reload has responses from two different page loads, and only this
           // makes their timestamps comparable (and the reload visible).
           client_time_origin_ms: r.clientTimeOriginMs ?? null,
-          ...(audioStoragePath
-            ? {
-                audio_storage_path: audioStoragePath,
-                audio_mime_type: r.audioMimeType,
-                audio_duration_ms: r.audioDurationMs,
-                audio_file_size_bytes: r.audioBlob?.size ?? null,
-              }
-            : {}),
         });
+      }
+
+      // Uploads run CONCURRENTLY, in small batches.
+      //
+      // They used to be awaited one at a time inside the loop above: 17 round
+      // trips in series, each carrying ~58 kB over a Bangladeshi mobile link.
+      // Latency dominated, and that is the whole of the 30-40 second submit —
+      // it was never Supabase load. The cap keeps a phone from opening every
+      // socket at once, which on a weak connection is slower, not faster.
+      const UPLOAD_CONCURRENCY = 4;
+      setUploadProgress({ done: 0, total: uploads.length });
+      for (let i = 0; i < uploads.length; i += UPLOAD_CONCURRENCY) {
+        const batch = uploads.slice(i, i + UPLOAD_CONCURRENCY);
+        const paths = await Promise.all(
+          batch.map((u) => uploadParticipantAudio(d.sessionId, u.responseClientId, u.blob, u.mimeType)),
+        );
+        batch.forEach((u, k) => {
+          const payload = responsesPayload[u.payloadIndex];
+          payload.audio_storage_path = paths[k];
+          payload.audio_mime_type = u.mimeType;
+          payload.audio_duration_ms = u.durationMs;
+          payload.audio_file_size_bytes = u.blob.size;
+        });
+        setUploadProgress({ done: Math.min(i + batch.length, uploads.length), total: uploads.length });
       }
 
       const { error: rpcErr } = await supabase.rpc('submit_session', {
@@ -1296,6 +1330,11 @@ export default function TestRunner() {
           <p className="muted" lang="bn">
             জমা দেওয়া হচ্ছে…
           </p>
+          {uploadProgress && uploadProgress.total > 0 && (
+            <p className="small" lang="bn">
+              অডিও পাঠানো হচ্ছে: {uploadProgress.done} / {uploadProgress.total}
+            </p>
+          )}
         </div>
       </main>
     );
@@ -1444,7 +1483,36 @@ function ItemScreen({
 }) {
   const instructionRef = useRef<HTMLAudioElement>(null);
   const stimulusRef = useRef<HTMLAudioElement>(null);
-  const [instructionDone, setInstructionDone] = useState(false);
+  /**
+   * Gate: has the instruction been satisfied for this item?
+   *
+   * SEEDED FROM THE PERSISTED PLAY COUNT. This was plain `useState(false)`,
+   * and ItemScreen is keyed on item.id so it is guaranteed false after any
+   * reload -- while `replayCountInstruction` survives in the draft. A resumed
+   * item therefore demanded the instruction be heard (stimulusUnlocked false,
+   * "আগে নির্দেশনা শুনে নাও") while playInstruction() refused to run because
+   * the instruction had "already been played". Nothing could open that gate.
+   * Observed in the field on item 2.2.0 after a dropped connection.
+   */
+  const [instructionDone, setInstructionDone] = useState(
+    () => (response.replayCountInstruction ?? 0) > 0,
+  );
+  /**
+   * Has each clip actually SOUNDED during this mount? A reload resets these,
+   * which is precisely what makes them the right test for "has this child
+   * heard it", as distinct from the persisted "has it ever been played".
+   */
+  const [heardInstruction, setHeardInstruction] = useState(false);
+  const [heardStimulus, setHeardStimulus] = useState(false);
+  /**
+   * One forced replay per clip per item, for a participant who was
+   * interrupted with their play budget already spent. Booked to
+   * technicalRetryCount -- the existing field for forced, non-voluntary
+   * replays -- so replay_count_* stays a clean measure of voluntary
+   * re-listening and is not inflated by dropped calls.
+   */
+  const [retryUsedInstruction, setRetryUsedInstruction] = useState(false);
+  const [retryUsedStimulus, setRetryUsedStimulus] = useState(false);
   const [instructionSignedUrl, setInstructionSignedUrl] = useState<string | null>(null);
   const [stimulusSignedUrl, setStimulusSignedUrl] = useState<string | null>(null);
   /** Audio this item declares but that could not be loaded. Surfaced on screen
@@ -1597,6 +1665,9 @@ function ItemScreen({
   function handleInstructionEnded() {
     setPlaying(null);
     setInstructionDone(true);
+    // Set on `ended`, not on play(), so an interrupted clip still counts as
+    // outstanding and keeps its play control on screen.
+    setHeardInstruction(true);
     // No auto-chain into the stimulus. The instruction must be HEARD, and only
     // then does the stimulus become playable as a separate, deliberate press
     // -- see the two-step buttons below. This matters most where the stimulus
@@ -1608,6 +1679,7 @@ function ItemScreen({
 
   function handleStimulusEnded() {
     setPlaying(null);
+    setHeardStimulus(true);
     markStimulusEnded();
   }
 
@@ -1624,6 +1696,31 @@ function ItemScreen({
   const stimulusPlayed = (response.replayCountStimulus ?? 0) > 0;
   /** The stimulus stays locked until the instruction has been heard through. */
   const stimulusUnlocked = !hasInstruction || instructionDone;
+
+  /**
+   * A play is COUNTED when it starts; the anchor is only written when the clip
+   * ENDS. An interruption between the two -- a phone call, the tab suspending,
+   * a reload -- left the item counted-as-played with no anchor, which hid the
+   * primary button (it requires !stimulusPlayed), hid the replay button (it
+   * requires the anchor) and kept the response area disabled. The item became
+   * permanently unanswerable with no control on screen at all. Observed in the
+   * field on item 3.1.1.
+   *
+   * INVARIANT, enforced by the conditions below: while an item is not yet
+   * answerable there is ALWAYS a visible control that plays its stimulus.
+   */
+  const stimulusNeedsAnchor = hasStimulus && response.stimulusFirstEndClientTs == null;
+  /** Counted as played, but this child has not actually heard it this time. */
+  const instructionOutstanding = hasInstruction && instructionPlayed && !heardInstruction;
+  const stimulusOutstanding = hasStimulus && stimulusPlayed && (!heardStimulus || stimulusNeedsAnchor);
+  /** Budget spent and still outstanding: the one free forced replay applies. */
+  const instructionRetryAvailable =
+    instructionOutstanding && !instructionReplaysLeft && !retryUsedInstruction;
+  const stimulusRetryAvailable = stimulusOutstanding && !stimulusReplaysLeft && !retryUsedStimulus;
+  /** Is there any path by which this clip can sound right now? Buttons are
+   *  rendered on this, so a control is never shown that would do nothing. */
+  const canPlayInstruction = instructionReplaysLeft || instructionRetryAvailable;
+  const canPlayStimulus = stimulusReplaysLeft || stimulusRetryAvailable;
 
   /**
    * Only one clip may sound at a time, and nothing new may start while one is
@@ -1657,35 +1754,57 @@ function ItemScreen({
     return true;
   }
 
+  /**
+   * One entry point per clip, for both the first play and every replay.
+   *
+   * These were four functions -- play/replay per clip -- each with its own
+   * guard, and the first-play guards (`if (instructionPlayed) return`) are what
+   * made a resumed item unrecoverable. Collapsing them means a single rule
+   * decides both whether a clip may sound and which counter it is booked to,
+   * so the two can no longer disagree.
+   *
+   * Booking: the voluntary replay counter while budget remains, otherwise the
+   * single forced technicalRetryCount play that rescues an interrupted
+   * participant. A dropped call must never look like a child choosing to
+   * listen again.
+   */
   function playInstruction() {
-    if (instructionPlayed || audioLocked) return;
-    if (startClip('instruction')) {
-      onPatch({ replayCountInstruction: (response.replayCountInstruction ?? 0) + 1 });
+    if (audioLocked) return;
+    if (instructionReplaysLeft) {
+      if (startClip('instruction')) {
+        onPatch({ replayCountInstruction: (response.replayCountInstruction ?? 0) + 1 });
+      }
+      return;
+    }
+    if (instructionRetryAvailable && startClip('instruction')) {
+      setRetryUsedInstruction(true);
+      onPatch({ technicalRetryCount: (response.technicalRetryCount ?? 0) + 1 });
     }
   }
 
   function playStimulus() {
-    if (!stimulusUnlocked || stimulusPlayed || audioLocked) return;
-    if (startClip('stimulus')) {
-      onPatch({ replayCountStimulus: (response.replayCountStimulus ?? 0) + 1 });
+    if (!stimulusUnlocked || audioLocked) return;
+    if (stimulusReplaysLeft) {
+      if (startClip('stimulus')) {
+        onPatch({ replayCountStimulus: (response.replayCountStimulus ?? 0) + 1 });
+      }
+      return;
+    }
+    if (stimulusRetryAvailable && startClip('stimulus')) {
+      setRetryUsedStimulus(true);
+      onPatch({ technicalRetryCount: (response.technicalRetryCount ?? 0) + 1 });
     }
   }
 
-  function replayInstruction() {
-    if (!instructionReplaysLeft || audioLocked) return;
-    if (startClip('instruction')) {
-      onPatch({ replayCountInstruction: (response.replayCountInstruction ?? 0) + 1 });
-    }
-  }
-
-  function replayStimulus() {
-    if (!stimulusReplaysLeft || audioLocked) return;
-    if (startClip('stimulus')) {
-      onPatch({ replayCountStimulus: (response.replayCountStimulus ?? 0) + 1 });
-    }
-  }
-
-  const canAdvance = response.hasAnswered && hasRealAnswer(response);
+  /**
+   * `!recording` is load-bearing. A participant could press Next with the mic
+   * still live: ItemScreen unmounted, AudioRecord's cleanup stopped the stream
+   * TRACKS without calling MediaRecorder.stop(), and the recorder then fired
+   * onstop having never delivered a chunk -- producing a 0-byte blob with a
+   * plausible duration_ms. Eight such recordings reached the database across
+   * six participants before this guard existed.
+   */
+  const canAdvance = response.hasAnswered && hasRealAnswer(response) && !recording;
 
   // Demo items (item_code ending ".0" -- see isDemoItem) get an immediate
   // right/wrong reveal before advancing -- real items never do, and never
@@ -1806,7 +1925,7 @@ function ItemScreen({
 
       {/* Step 1: the instruction, on its own. Nothing else is offered until
           it has been heard through. */}
-      {hasInstruction && !instructionPlayed && (
+      {hasInstruction && !instructionDone && canPlayInstruction && (
         <div className="replay-row">
           <button
             type="button"
@@ -1821,7 +1940,7 @@ function ItemScreen({
       )}
 
       {/* Step 2: the stimulus, enabled only once the instruction is done. */}
-      {hasStimulus && !stimulusPlayed && (
+      {hasStimulus && stimulusNeedsAnchor && canPlayStimulus && (
         <div className="replay-row">
           <button
             type="button"
@@ -1841,13 +1960,13 @@ function ItemScreen({
       )}
 
       <div className="replay-row">
-        {!disabled && hasInstruction && item.is_instruction_replayable && instructionDone && instructionReplaysLeft && (
+        {!disabled && hasInstruction && item.is_instruction_replayable && instructionDone && canPlayInstruction && (
           <button
             type="button"
             className="replay-button"
             disabled={audioLocked}
-            onPointerDown={replayInstruction}
-            onClick={onKeyboardActivate(replayInstruction)}
+            onPointerDown={playInstruction}
+            onClick={onKeyboardActivate(playInstruction)}
           >
             🔊 নির্দেশনা আবার শুনুন
           </button>
@@ -1855,13 +1974,13 @@ function ItemScreen({
         {hasStimulus &&
           item.is_stimulus_replayable === true &&
           response.stimulusFirstEndClientTs != null &&
-          stimulusReplaysLeft && (
+          canPlayStimulus && (
             <button
               type="button"
               className="replay-button"
               disabled={audioLocked}
-              onPointerDown={replayStimulus}
-              onClick={onKeyboardActivate(replayStimulus)}
+              onPointerDown={playStimulus}
+              onClick={onKeyboardActivate(playStimulus)}
             >
               🔊 আবার শুনুন
             </button>
@@ -1909,10 +2028,17 @@ function ItemScreen({
       {/* A greyed Next on a freshly-loaded item reads as "stuck" unless it
           says why. Only shown once the audio gate is open, so it never
           competes with the "listen first" instruction above. */}
-      {!canAdvance && !disabled && (
-        <p className="small muted next-hint" lang="bn">
-          উত্তর দিলে "পরবর্তী" বাটন চালু হবে
+      {recording ? (
+        <p className="small next-hint" lang="bn">
+          রেকর্ডিং চলছে — আগে "থামাও" বোতামে চাপ দাও
         </p>
+      ) : (
+        !canAdvance &&
+        !disabled && (
+          <p className="small muted next-hint" lang="bn">
+            উত্তর দিলে "পরবর্তী" বাটন চালু হবে
+          </p>
+        )
       )}
     </div>
   );

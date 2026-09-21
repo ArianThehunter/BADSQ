@@ -669,6 +669,52 @@ export type Database = {
       }
     }
     Views: {
+      rating_queue_v1: {
+        Row: {
+          audio_id: string
+          response_id: string
+          storage_path: string
+          mime_type: string | null
+          duration_ms: number | null
+          file_size_bytes: number | null
+          rating_status: string
+          is_reliability_subsample: boolean
+          notes: string | null
+          primary_rating: boolean | null
+          primary_verdict: string | null
+          secondary_verdict: string | null
+          primary_rater_id: string | null
+          secondary_rater_id: string | null
+          uploaded_at: string
+          item_code: string
+          stimulus_text: string | null
+          correct_answer: string | null
+          domain: string
+          subdomain: string | null
+          participant_id: string | null
+          anonymized_code: string | null
+          class_grade: number | null
+        }
+        Relationships: []
+      }
+      participant_roster_v1: {
+        Row: {
+          id: string
+          anonymized_code: string
+          class_grade: number | null
+          age_years: number | null
+          gender: string | null
+          home_area: string | null
+          created_at: string
+          session_id: string | null
+          session_status: string | null
+          response_count: number
+          recording_count: number
+          recordings_pending: number
+          recordings_empty: number
+        }
+        Relationships: []
+      }
       full_export_v1: {
         Row: {
           age_years: number | null

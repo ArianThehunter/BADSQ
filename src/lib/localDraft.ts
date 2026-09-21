@@ -294,7 +294,10 @@ export function newEmptyDraft(sessionId: string, assignedCode: string): LocalDra
  * disagree about what counts as answered.
  */
 export function hasRealAnswer(r: ResponseDraft): boolean {
-  if (r.audioBlob !== null) return true;
+  // `!== null` alone was not enough: a zero-length Blob is not null, so a
+  // recording that produced no audio at all still satisfied the gate, advanced
+  // the participant, uploaded, and reached a rater as a silent file.
+  if (r.audioBlob !== null && r.audioBlob.size > 0) return true;
   if (r.selectedOptionKey !== null && r.selectedOptionKey.trim() !== '') return true;
   if (r.typedValue !== null && r.typedValue.trim() !== '') return true;
   return false;
