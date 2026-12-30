@@ -11,7 +11,7 @@ detail, this document states the behaviour, not the code.
 ## 0. Status of this document, and how to read its claims
 
 This documentation was written by reading the repository that builds and runs the instrument:
-the database migrations (0001–0027), the participant-facing application source, the researcher
+the database migrations (0001–0033), the participant-facing application source, the researcher
 admin panel, the two verification suites, the five phase reports, and
 `BADSQ_Technical_Design_Draft_v1.md`. Where the code and the design draft disagree, **the code
 is treated as the truth** and the divergence is stated.
@@ -39,7 +39,7 @@ the admin panel, so counts can change; the queries that produce them are trivial
 **Revised 2026-09-16**, after a three-device pilot (Android/Chrome, iPhone/Safari, Windows/Edge)
 and a review of the exported files. Four things changed materially: the export now carries the
 answer key and option text (§7), a blind second-rating path now exists so inter-rater agreement
-is collectable (§4.6), audio retention is now deletion at 90 days (§6.5), and one earlier claim
+is collectable (§4.6), audio retention is defined (§6.5), and one earlier claim
 about missing answer keys was **wrong and is corrected in §4.4**.
 
 ---
@@ -546,10 +546,6 @@ Both verdicts reach the export as `audio_review_verdict` and `audio_second_verdi
 three categories. **The platform does not compute agreement** — that is an analysis step, and
 three-category agreement is yours to compute from those two columns.
 
-One consequence to plan around: audio is destroyed 90 days after upload (§6.5), so **both rating
-passes must be completed within 90 days of a participant's session.** A recording deleted before
-it is rated is data lost permanently, because the rating is the only thing that outlives the file.
-
 ---
 
 ## 5. Criterion classification
@@ -780,43 +776,22 @@ ability as a confound, which is the correct choice for a dyslexia screener and d
 the population under study. It helps one group and excludes another, and both halves of that
 trade-off should be reported.
 
-### 6.5 Audio retention — 90 days
+### 6.5 Audio retention
 
 Audio recordings of children's voices are the most sensitive data the study holds.
 
-**Participant audio is destroyed 90 days after upload.** The schema was built for this from the
-start: `audio_recordings` is a separate table from `responses` precisely so a recording can be
-destroyed while the rating, the latency and the item linkage survive it. Every recording carries
-the date its audio must go.
+**Recordings are kept with no expiry**, so that the research team can revisit them, for example to
+re-rate or to check a verdict. They are stored in a private bucket readable only by allowlisted
+researchers. `audio_recordings` is a separate table from `responses`, so a recording can be
+destroyed while its rating, latency and item linkage survive. A single participant's entire record,
+audio included, can be deleted from the admin panel.
 
-This policy has moved twice and the record should say so plainly. The original design committed
-to deletion after the study but never implemented it — `scheduled_deletion_at` and `deleted_at`
-existed from migration `0001` and were written by no code. Retention was then changed to
-indefinite during development. It has now been set to **90 days from upload** by decision of the
-principal researcher (migration `0027`, 2026-09-16), and this time it is implemented.
+Exported CSVs contain playable audio links that do not expire in practice. Anyone holding the file
+can listen, so exported files must be handled as sensitive data.
 
-What that means in practice, stated precisely:
-
-- The **audio file** is destroyed. The **row** is kept forever — the human verdict, the response
-  latency and the item it answers are the research data and outlive the recording by design.
-- Deletion is performed from the admin panel, through the Storage API. It is **not** automatic:
-  nothing runs on a schedule, so it happens only when a researcher does it. This is a deliberate
-  choice — destroying a child's voice recording should be an act someone performs — but it means
-  the commitment depends on the procedure being followed, and it belongs in the project calendar.
-- Exported audio links expire after **30 days**, deliberately shorter than the recording's life so
-  a link can never outlive the file.
-
-**The operational consequence is significant and easy to under-estimate.** Both rating passes —
-the primary verdict and, for the reliability subsample, the independent second rating — must be
-finished within 90 days of a participant's session. A recording deleted before it is rated is
-data lost permanently, because the rating is the only thing that survives the file. The admin
-panel warns specifically about recordings falling due that are still unrated or still missing
-their second rating.
-
-**The consent form must match.** Whatever parents sign has to state 90-day deletion of audio and
-indefinite retention of the derived data. That reconciliation is a research-team task; the
-platform now behaves as described, but the repository does not contain the consent form and
-cannot confirm the two agree.
+**The consent form must match.** What parents sign, and what the paper reports, has to state that
+audio is retained indefinitely. The repository does not contain the consent form and cannot confirm
+that the two agree.
 
 ---
 
@@ -884,9 +859,7 @@ Two gaps recorded in earlier revisions of this document have been closed (migrat
 Still not in the file, by design:
 
 - **The audio itself.** A CSV is text. The export carries each recording's storage path and a
-  signed link, which expires after **30 days** — deliberately shorter than the 90-day life of the
-  recording, so a link can never outlive the file it points at. Fresh links can be regenerated by
-  re-exporting.
+  playable link (§6.5).
 
 ### 7.4 Unit of analysis and the derived layer
 
@@ -1112,8 +1085,8 @@ Still open, and all of them research-team decisions rather than software work:
 
 1. **Recover or write the Development Report** (§2). Without it the instrument's theoretical
    grounding, the criterion rule and the domain weights cannot be documented at all.
-2. **Make the consent form match the system** (§6.5): 90-day deletion of audio, indefinite
-   retention of the derived data. The repository does not contain the form and cannot check.
+2. **Make the consent form match the system** (§6.5): indefinite retention of audio and
+   of the derived data. The repository does not contain the form and cannot check.
 3. **Decide and state the post-submission withdrawal policy** (§6.1). Full anonymity means there
    is currently no route to withdraw after submitting.
 4. **Fix the consent-record provenance question** (§5.2) — Q1–Q3 are entered by the child
@@ -1124,8 +1097,7 @@ Still open, and all of them research-team decisions rather than software work:
    unknown, and item order is fixed so fatigue is confounded with domain.
 
 Closed since the previous revision: the export now carries the answer key and option text; a
-blind second-rating path exists so inter-rater agreement is collectable; audio retention is
-implemented and audio is destroyed 90 days after upload; the security verification suite has been
+blind second-rating path exists so inter-rater agreement is collectable; the security verification suite has been
 rewritten against the contracts that actually hold; the consent-record and answer-key row-doubling hazards are constrained; the
 view-drift release gate passes again; and the iOS audio path has now been exercised on real
 hardware (§9.5). Pilot data collected before the option-order fix has been deleted along with the

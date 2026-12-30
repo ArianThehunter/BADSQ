@@ -83,6 +83,7 @@ allowlist(view_name, out_col, reason) as (
     ('full_export_v1', 'audio_notes', 'audio_recordings.notes, prefixed'),
     ('full_export_v1', 'audio_marked_correct', 'audio_recordings.primary_rating, renamed to say what it means in the export'),
     ('full_export_v1', 'audio_review_verdict', 'audio_recordings.primary_verdict, prefixed'),
+    ('full_export_v1', 'audio_second_verdict', 'audio_recordings.secondary_verdict, prefixed'),
     ('full_export_v1', 'session_started_at', 'sessions.started_at, prefixed to separate it from responses.submitted_at'),
     ('full_export_v1', 'session_ended_at', 'sessions.ended_at, prefixed'),
     ('participant_summary_v1', 'session_started_at', 'sessions.started_at, prefixed'),

@@ -49,11 +49,6 @@ no third-party scripts or asset requests** of any kind. The Bangla webfont is se
 (see [public/fonts/README.md](public/fonts/README.md)) rather than loaded from Google Fonts,
 so no participant IP address is ever disclosed to a third party. Keep it that way.
 
-**Participant audio is destroyed 90 days after upload** (migration `0027`). The rating, the
-latency and the item linkage survive — that is why `audio_recordings` is a separate table from
-`responses`. Deletion is a manual action in the admin panel's Health view and **nothing runs on
-a schedule**, so it will not happen unless someone does it. Put it in the project calendar.
-
 ## Setup
 
 ```bash
@@ -77,7 +72,7 @@ Dashboard steps that are **not** automatable:
 
 ## Migrations
 
-`supabase/migrations/` holds 27 files, applied in order. The early ones are summarised; the
+`supabase/migrations/` holds 33 files, applied in order. The early ones are summarised; the
 recent ones matter most for anyone reading the current schema.
 
 | File | Contents |
@@ -95,7 +90,7 @@ recent ones matter most for anyone reading the current schema.
 | `0024_retire_subdomain_intro_screens.sql` | Retires 17 subdomain intro screens via `active` (text preserved) |
 | `0025_export_completeness_and_timing_integrity.sql` | Answer key + option text in the export; `client_time_origin_ms`; one consent row per participant; one correct option per item; drops `ml_export_v1`/`ml_snapshots` |
 | `0026_second_rater_path.sql` | `secondary_verdict`, distinct-rater constraint, drops the misleading `agreement` column |
-| `0027_audio_retention_90_days.sql` | Audio destroyed 90 days after upload |
+| `0027_audio_retention_90_days.sql` | Audio retention columns, default and index |
 
 Apply with `supabase migration up`, or paste each file into the SQL editor in order.
 
@@ -130,7 +125,7 @@ scripts/check_view_drift.sql         # standing release gate — run before ever
 ```
 
 **`check_view_drift.sql` is current and passing.** Every view output column must resolve to a
-real base column or be explicitly allowlisted; the allowlist carries 75 reviewed entries and the
+real base column or be explicitly allowlisted; the allowlist carries 85 reviewed entries and the
 gate returns zero unexplained drift. It is what stands between a future base-column rename and a
 third silent recurrence of the defect that broke `ml_export_v1` and then `public_items`.
 
@@ -163,13 +158,11 @@ It also fixed a **destructive** line in PART 1: the cleanup did
 starts with `BADSQ-`, so running the suite against a live database would have silently deleted
 every real consent record.
 
-**Verified state, 2026-09-16:** PARTS 1–8, 16 and 17 were executed against the live database —
-**66 assertions, 66 passed, 0 failed** — and the teardown was confirmed to leave zero fixture
-rows. PARTS 9–15 (storage, consent linkage, Unicode, hardening, migrations 0006–0008) are
-unchanged v6 code apart from PART 12's regenerated allowlist and **were not re-executed in that
-session**; run the file end to end in the SQL editor to confirm all 107. Record the result here
-when you do — and do not carry an assertion count forward from an older report, which is how the
-previous "84 assertions, 84 passed" claim outlived its truth.
+**Verified state, 2026-12-30 (v8):** **112 assertions, 112 passed, 0 failed**, twice in a row, with
+zero fixture rows left. Run end to end on a local Postgres 16 with all 33 migrations applied and
+Supabase's `auth`/`storage` schemas and default grants stubbed. It was not run against the live
+database. v8 adds six assertions that no client role can write through `public_items`, and fixes a
+teardown that aborted and a cleanup line that would have deleted real consent rows without a code.
 
 ## Deployment
 
@@ -194,7 +187,7 @@ Two CSVs from the admin panel's Health view, over the same data at different gra
   consent answers, item metadata, the response, **the answer key** (`correct_answer` for typed
   and spoken items, `correct_option_key`/`correct_option_text` for choice formats), the option
   text the participant actually saw, both human audio verdicts, both latency anchors, and device
-  context. Audio links in it expire after 30 days.
+  context.
 - **Participant summary** — one row per participant, wide. Demographics, session duration, audio
   verdict tallies, per-subdomain aggregates, and then every item's answer, option text, verdict
   and latency on that participant's own row, for visualisation.
@@ -236,5 +229,5 @@ src/
   admin/HealthView.tsx         Operational counts, audio retention, CSV exports
   types/database.types.ts      Generated from the live schema — regenerate, never hand-edit
 scripts/                       Verification suites, the view-drift gate, participant-data reset
-supabase/migrations/           0001 … 0027
+supabase/migrations/           0001 … 0033
 ```

@@ -1,5 +1,5 @@
 -- ============================================================================
--- BADSQ Platform — security verification suite (v7, post-migration 0027)
+-- BADSQ Platform — security verification suite (v8, post-migration 0033)
 --
 -- Run as `postgres` (Supabase SQL editor, or the MCP execute_sql tool).
 -- Re-runnable: PART 1 rebuilds all fixtures from scratch.
@@ -104,7 +104,7 @@ create or replace function verify.assert(
   p_section text, p_assertion text, p_expected text, p_actual text, p_pass boolean
 ) returns void language sql as $fn$
   insert into verify.results (section, assertion, expected, actual, pass)
-  values (p_section, p_assertion, p_expected, p_actual, p_pass);
+  values (p_section, p_assertion, p_expected, p_actual, coalesce(p_pass, false));
 $fn$;
 create or replace function verify.become(p_uid uuid) returns void language sql as $fn$
   select set_config('role','authenticated',true),
@@ -139,6 +139,8 @@ delete from responses where session_id in (
 delete from consent_records where participant_id in (
   select id from participants
   where created_by_auth_uid in (select v from verify.ids where k in ('P1','P2')));
+delete from consent_records where assigned_code in (
+  select assigned_code from sessions where auth_uid in (select v from verify.ids where k in ('P1','P2')));
 update sessions set participant_id = null
   where auth_uid in (select v from verify.ids where k in ('P1','P2'));
 delete from participants where created_by_auth_uid in (select v from verify.ids where k in ('P1','P2'));
@@ -998,13 +1000,14 @@ begin
 end $$;
 
 do $$
-declare v_ok boolean := false; v_actual text;
+declare v_ok boolean := false; v_actual text; v_id uuid;
 begin
   begin
     insert into consent_records (assigned_code, consent_given, consent_date)
-    values (null, true, current_date);
+    values (null, true, current_date) returning id into v_id;
     v_ok := true; v_actual := 'accepted (NULL codes still permitted)';
-    delete from consent_records where assigned_code is null;
+    -- By id: a bare `where assigned_code is null` would delete REAL consent rows.
+    delete from consent_records where id = v_id;
   exception when others then v_actual := SQLSTATE||': '||SQLERRM;
   end;
   perform verify.assert('consent','a consent row with NULL code is still permitted (partial unique index)',
@@ -1228,7 +1231,17 @@ language sql stable as $fn$
       ('participant_summary_v1','d5_2_replays'),
       ('participant_summary_v1','sr_answered'),
       ('participant_summary_v1','sr_mean_latency_ms'),
-      ('public_items','practice_correct_answer')
+      ('public_items','practice_correct_answer'),
+      ('full_export_v1','audio_second_verdict'),
+      ('ml_ready_export_v1','computed_correct'),
+      ('ml_ready_export_v1','audio_capture_ok'),
+      ('participant_roster_v1','session_status'),
+      ('participant_roster_v1','response_count'),
+      ('participant_roster_v1','recording_count'),
+      ('participant_roster_v1','recordings_pending'),
+      ('participant_roster_v1','recordings_empty'),
+      ('rating_queue_v1','audio_id'),
+      ('rating_overwrites_v1','replaced_by')
   )
   select c.view_name, c.out_col,
          (case when al.out_col is not null then 'ALLOWLISTED' else 'DRIFT' end)::text
@@ -1262,7 +1275,7 @@ begin
 end $$;
 
 -- Every alias must be DECLARED, not merely tolerated. Counted rather than
--- string-matched: the list is 75 entries long and a diff of it is unreadable
+-- string-matched: the list is 85 entries long and a diff of it is unreadable
 -- in an assertion message, but a change in its SIZE is exactly what should
 -- make someone look.
 do $$
@@ -1270,7 +1283,7 @@ declare v_n int;
 begin
   select count(*) into v_n from verify.view_drift() where verdict='ALLOWLISTED';
   perform verify.assert('view_drift_gate','every intentional view alias is declared and reviewed',
-    '75 allowlisted aliases', v_n||' allowlisted', v_n = 75);
+    '85 allowlisted aliases', v_n||' allowlisted', v_n = 85);
 end $$;
 
 
@@ -1790,14 +1803,14 @@ end $$;
 
 -- ---- 16.5 retention ------------------------------------------------------
 do $$
-declare v_sched timestamptz; v_up timestamptz; v_days numeric;
+declare v_dated int; v_n int;
 begin
-  select a.scheduled_deletion_at, a.uploaded_at into v_sched, v_up
+  select count(*), count(a.scheduled_deletion_at) into v_n, v_dated
   from audio_recordings a join responses r on r.id=a.response_id
-  where r.session_id = verify.sid('S1') limit 1;
-  v_days := round(extract(epoch from (v_sched - v_up))/86400);
-  perform verify.assert('retention','every new recording is scheduled for destruction 90 days after upload (0027)',
-    '~90 days', coalesce(v_days::text,'NULL')||' days', v_days between 89 and 91);
+  where r.session_id = verify.sid('S1');
+  perform verify.assert('retention','a new recording gets no deletion date (0033)',
+    'at least 1 recording, 0 with a date', v_n||' recording(s), '||v_dated||' with a date',
+    v_n > 0 and v_dated = 0);
 end $$;
 
 do $$
@@ -1829,6 +1842,38 @@ begin
 end $$;
 
 
+-- ---- 16.7 the participant-facing views are read-only (0032) --------------
+-- Attempts the real write as each client role; a grant check alone would miss
+-- another route to the same hole. The savepoint-like inner block undoes a
+-- write that wrongly succeeds, so a failure here never alters the item bank.
+do $$
+declare v_role text; v_op text; v_n int; v_actual text; v_pass boolean;
+begin
+  foreach v_role in array array['anon','authenticated'] loop
+    foreach v_op in array array['update','delete','insert'] loop
+      begin
+        if v_role = 'anon' then perform verify.become_anon();
+        else perform verify.become(verify.uid('P1')); end if;
+        if v_op = 'update' then
+          update public_items set stimulus_text = 'x' where item_code = 'VT.MCQ1';
+        elsif v_op = 'delete' then
+          delete from public_items where item_code = 'VT.MCQ2';
+        else
+          insert into public_items (id, item_code, domain, response_format)
+          values (gen_random_uuid(), 'VT.INJECT', '1', 'MCQ_TAP');
+        end if;
+        get diagnostics v_n = row_count;
+        raise exception using errcode = 'P0001', message = 'WRITE ACCEPTED: '||v_n||' row(s)';
+      exception when others then
+        v_actual := SQLSTATE||': '||SQLERRM; v_pass := SQLSTATE = '42501';
+      end;
+      perform verify.unbecome();
+      perform verify.assert('view_write', v_role||' cannot '||v_op||' items through public_items (0032)',
+        'refused with 42501', v_actual, v_pass);
+    end loop;
+  end loop;
+end $$;
+
 -- ============================================================================
 -- PART 17 — TEARDOWN
 -- ============================================================================
@@ -1856,6 +1901,10 @@ begin
   delete from responses where session_id = any(v_fixture_sessions);
   delete from consent_records where participant_id in (
     select participant_id from sessions where id = any(v_fixture_sessions) and participant_id is not null);
+  -- PART 10 also creates consent rows keyed by assigned_code alone. Missing
+  -- these made the sessions delete below fail its FK and abort the teardown.
+  delete from consent_records where assigned_code in (
+    select assigned_code from sessions where id = any(v_fixture_sessions));
   update sessions set participant_id = null where id = any(v_fixture_sessions);
   delete from participants where created_by_auth_uid in (select v from verify.ids where k in ('P1','P2'));
   delete from sessions where id = any(v_fixture_sessions);

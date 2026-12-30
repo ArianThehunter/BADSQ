@@ -162,8 +162,8 @@ export default function HealthView() {
         >
           <h3 style={{ marginTop: 0 }}>Audio retention</h3>
           <p className="muted small">
-            Participant recordings are destroyed <strong>90 days after upload</strong>. The rating, the latency
-            and the item linkage are kept forever — only the audio itself goes.
+            Recordings are kept with <strong>no expiry</strong>. Only a recording that has been given a deletion
+            date can be destroyed here; its rating, latency and item linkage are always kept.
           </p>
 
           <div className="grid-2">
@@ -205,8 +205,7 @@ export default function HealthView() {
             <p className="muted small" style={{ marginTop: '0.5rem', marginBottom: 0 }}>
               This is a manual step, run here rather than automatically: deleting a child&apos;s voice recording is
               not something that should happen without someone choosing to do it. It removes the file through
-              Storage and records when that happened. Nothing is scheduled to run on its own, so it has to be done
-              — put it in the project calendar.
+              Storage and records when that happened. Nothing is scheduled to run on its own.
             </p>
           </div>
         </div>
@@ -257,8 +256,7 @@ export default function HealthView() {
           <code>is_correct</code> is intentionally NULL for every format — all scoring happens in
           your own offline analysis against the answer key in the item bank, which is what the
           ML-ready file above already does for you. For <code>AUDIO_RECORD</code> responses the
-          export also includes a playable URL (valid 90 days; <code>audio_storage_path</code> lets
-          you regenerate it afterwards) and the reviewer's verdict as{' '}
+          export also includes a playable URL (no practical expiry, so treat the file as sensitive: anyone holding it can play the audio) and the reviewer's verdict as{' '}
           <code>audio_review_verdict</code> — <code>correct</code>, <code>incorrect</code> or{' '}
           <code>unclear</code>.
         </p>

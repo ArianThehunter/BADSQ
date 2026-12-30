@@ -399,21 +399,21 @@ export type RetentionSummary = {
 };
 
 /**
- * Retention status for participant audio (migration 0027: destroy 90 days
- * after upload).
+ * Retention status for participant audio. Recordings have no expiry by
+ * default (migration 0033); these counts cover any given a date deliberately.
  *
  * `dueSoonUnrated` and `dueSoonMissingSecond` are the numbers that actually
  * matter operationally. Deleting audio is the commitment; deleting audio that
  * was never rated is data lost permanently, because the rating is the only
  * thing that outlives the file. With the reliability subsample now requiring
- * two independent passes, BOTH have to finish inside the 90 days.
+ * two independent passes, BOTH have to finish before that date.
  */
 export async function getRetentionSummary(): Promise<RetentionSummary> {
   const now = new Date();
   const soon = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString();
 
   // PAGED. Unbounded, this silently truncated at 1000 rows and UNDER-reported
-  // how much audio was approaching its 90-day destruction date — the one
+  // how much audio was approaching its destruction date — the one
   // number here whose failure is irreversible, since the rating is the only
   // thing that outlives the file.
   const rows: {
@@ -663,6 +663,10 @@ async function fetchFullExportRows(): Promise<Record<string, unknown>[]> {
     const { data, error } = await supabase
       .from('full_export_v1')
       .select('*')
+      // A unique sort key: without one, pages can repeat or skip rows.
+      .order('session_started_at')
+      .order('item_code')
+      .order('response_id')
       .range(from, from + EXPORT_PAGE_SIZE - 1);
     if (error) fail('Could not load the export data', error);
     if (!data || data.length === 0) break;
@@ -685,6 +689,10 @@ async function fetchMlReadyExportRows(): Promise<Record<string, unknown>[]> {
     const { data, error } = await supabase
       .from('ml_ready_export_v1')
       .select('*')
+      // A unique sort key: without one, pages can repeat or skip rows.
+      .order('session_started_at')
+      .order('item_code')
+      .order('response_id')
       .range(from, from + EXPORT_PAGE_SIZE - 1);
     if (error) fail('Could not load the ML-ready export data', error);
     if (!data || data.length === 0) break;
@@ -727,15 +735,8 @@ function csvEscape(value: unknown): string {
 /**
  * Lifetime of the playable audio links written into the CSV.
  *
- * 30 days, reduced from a 10-year horizon when retention policy changed to
- * deletion 90 days after upload (migration 0027). A link must never outlive
- * the file it points at: a decade-long token to a recording that is destroyed
- * at 90 days is both useless after that point and, before it, a bearer
- * credential far outliving the commitment made to the child's parents.
- *
- * A CSV is opened well after it is downloaded, so the app's ordinary 300s
- * playback links would already be dead; 30 days is a "download and work
- * through it" window that still expires well inside the retention period.
+ * Effectively no expiry: signed URLs must carry one, so this is ten years.
+ * Recordings are kept indefinitely and may be revisited for research.
  *
  * PRIVACY NOTE: each link is a bearer token to a child's voice recording and
  * cannot be revoked without contacting Supabase support. Anyone holding the
@@ -743,7 +744,7 @@ function csvEscape(value: unknown): string {
  * exported alongside, so a researcher can always regenerate a fresh link from
  * the admin panel -- treat exported files as sensitive material.
  */
-const EXPORT_AUDIO_URL_EXPIRY_SECONDS = 60 * 60 * 24 * 30;
+const EXPORT_AUDIO_URL_EXPIRY_SECONDS = 60 * 60 * 24 * 365 * 10;
 
 /**
  * Fetches the entire raw dataset and triggers a CSV file download in the
@@ -825,6 +826,10 @@ async function fetchSummaryPivotRows(): Promise<Record<string, unknown>[]> {
     const { data, error } = await supabase
       .from('full_export_v1')
       .select(columns)
+      // A unique sort key: without one, pages can repeat or skip rows.
+      .order('session_started_at')
+      .order('item_code')
+      .order('response_id')
       .range(from, from + EXPORT_PAGE_SIZE - 1);
     if (error) fail('Could not load the per-item answers', error);
     if (!data || data.length === 0) break;
@@ -909,6 +914,9 @@ export async function downloadParticipantSummaryCsv(): Promise<number> {
     const { data, error } = await supabase
       .from('participant_summary_v1')
       .select('*')
+      // A unique sort key: without one, pages can repeat or skip rows.
+      .order('session_started_at')
+      .order('anonymized_code')
       .range(from, from + EXPORT_PAGE_SIZE - 1);
     if (error) fail('Could not load the participant summary', error);
     if (!data || data.length === 0) break;

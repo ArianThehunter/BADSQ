@@ -20,7 +20,7 @@ that was simply wrong**. Current status of everything recorded below:
 | 4.2 | `verify_security.sql` asserts the pre-0010/0012 contracts | **Closed** — rewritten as v7 (2026-09-16). See the note below: running it exposed two defects in the suite itself |
 | 4.3 | View-drift gate reports 72 failures and is effectively off | **Closed** — allowlist regenerated to 75 reviewed entries; zero unexplained drift |
 | 4.4 | Cohen's kappa cannot be computed; no second-rater interface | **Closed** — blind second-rating pass (0026), distinct-rater CHECK, both verdicts in the export |
-| 4.5 | Audio-deletion commitment has no implementation | **Closed** — 90-day retention implemented (0027), deletion performed from HealthView through the Storage API. Manual by design; nothing runs on a schedule |
+| 4.5 | Audio-deletion commitment has no implementation | **Closed** — recordings are kept with no expiry (0033); deletion is possible from the admin panel through the Storage API |
 | 4.6 | 29 items with determinate answers have no answer key | **WRONG — retracted.** See below |
 | 4.7 | Contaminated pilot data in 3.2 and SR (option-order defect) | **Moot** — all pilot data deleted before real collection |
 | 4.8 | 29 stuck sessions, 3 orphaned audio objects, `.env.example` | Sessions and objects cleared. The `.env.example` claim was also wrong and was retracted on 2026-09-15 — it holds proper placeholders |

@@ -238,7 +238,7 @@ convenience"); the shipped schema routes through `session_id`. Divergence, delib
 | `secondary_rating` / `_rater_id` / `_rated_at` | — | YES | — | Written by the blind second-rating pass (0026). CHECK: `secondary_rater_id <> primary_rater_id`. |
 | `secondary_verdict` | text | YES | — | Added 0026. CHECK ∈ (`correct`,`incorrect`,`unclear`). The authoritative second verdict. |
 | ~~`agreement`~~ | — | — | — | **Dropped in 0026.** It compared two booleans that are both NULL when a recording is unrated *or* unclear, so an entirely unrated pair evaluated `true`. Compute agreement from the two verdict columns instead. |
-| `scheduled_deletion_at` | timestamptz | YES | `now() + 90 days` | Added as a default in 0027. When the audio must be destroyed. |
+| `scheduled_deletion_at` | timestamptz | YES | — | Optional. NULL (the default since 0033) means no expiry. |
 | `deleted_at` | timestamptz | YES | — | Stamped only when the Storage API confirms the file was removed. NULL = the file still exists. |
 | `notes` | text | YES | — | Added 0010. Free-text reviewer note. |
 | `primary_verdict` | text | YES | — | Added 0021. CHECK ∈ (`correct`,`incorrect`,`unclear`). **Authoritative verdict.** |
@@ -816,10 +816,11 @@ minutes, totals, audio verdict tallies, then per-subdomain `answered` / `mean_la
 `replays`. Summaries per subdomain rather than one column per item, so the column set survives
 item-bank edits.
 
-`downloadFullExportCsv()` additionally mints a **signed URL per recording**, valid for **30 days**
-(`EXPORT_AUDIO_URL_EXPIRY_SECONDS`), reduced from a 10-year horizon when retention became 90-day
-deletion (0027). A link must never outlive the file it points at, and a shorter window also limits
-how long a leaked CSV remains a working bearer credential to a child's voice.
+`downloadFullExportCsv()` additionally mints a **signed URL per recording**. Storage requires an
+expiry, so it is set to ten years (`EXPORT_AUDIO_URL_EXPIRY_SECONDS`), i.e. effectively none. Each
+link is a bearer credential to a child's voice recording: treat exported CSVs as sensitive.
+
+Every paged export sorts on a unique key. Without one, pages could repeat or skip rows.
 
 **`downloadParticipantSummaryCsv()` builds a wider file than the view.** It fetches the aggregates
 from `participant_summary_v1` and pivots per-item answers, option text, audio verdicts and
@@ -1058,6 +1059,15 @@ Apply in order (`supabase migration up`, or paste into the SQL editor).
 | 0022 | `participant_summary_v1`. |
 | 0023 | `item_options.display_order` + backfill; `save_item_version` ordinality; drops three empty export columns. |
 | 0024 | Retires all 17 subdomain intro screens (`active = false`, text preserved). |
+| 0025 | Answer key and option text in the export; `client_time_origin_ms`; one consent row per participant; one correct option per item. |
+| 0026 | Blind second rating: `secondary_verdict`, distinct-rater CHECK; drops `agreement`. |
+| 0027 | Audio retention columns' default and index (default removed by 0033). |
+| 0028 | `delete_participant_cascade()`. |
+| 0029 | `rating_queue_v1`, `participant_roster_v1`: admin joins moved into SQL. |
+| 0030 | `audio_rating_events` verdict history, `rating_overwrites_v1`. |
+| 0031 | `ml_ready_export_v1` with `computed_correct`, `audio_capture_ok`. |
+| 0032 | Makes `public_items` / `public_item_options` read-only for client roles. |
+| 0033 | Removes the audio expiry. |
 
 ⚠️ **`README.md` documents only 0001–0009** and describes the project as "Phase 4". It is stale by
 fifteen migrations.
@@ -1101,33 +1111,19 @@ shared outside the research team. The design draft and 0001 both describe `audio
 separated from `responses` specifically "so a recording can be **deleted post-study** (per the
 parental consent commitment) while the derived score persists."
 
-**State of that mechanism: implemented as of 0027 (2026-09-16).** Audio is destroyed **90 days
-after upload**.
+**Current state: recordings have no expiry** (0033). `scheduled_deletion_at` is NULL by default and
+nothing runs on a schedule.
 
-- `scheduled_deletion_at` defaults to `uploaded_at + 90 days`; pre-existing rows were backfilled
-  from their own upload time, not from the migration date.
-- Deletion runs from **HealthView**, via `deleteExpiredAudio()`. It goes through the **Storage
-  API**, not by deleting `storage.objects` rows — that is how this project produced orphaned blobs
-  before, and an orphaned blob is a file a parent was told no longer exists.
-- `deleted_at` is stamped **only** for rows whose file the API confirmed removed. A row marked
-  deleted while its file survives would report the commitment as kept when it is not.
-- The `audio_recordings` row is kept forever. The verdict, latency and item linkage are the
-  research data and outlive the audio by design — which is the whole reason this table is separate
-  from `responses`.
+- HealthView's destroy button acts only on recordings that have been given a deletion date, so by
+  default it is disabled. `deleteExpiredAudio()` goes through the **Storage API**; deleting
+  `storage.objects` rows leaves the blob behind.
+- `deleted_at` is stamped **only** for rows whose file the API confirmed removed.
+- The `audio_recordings` row is always kept. The verdict, latency and item linkage are the research
+  data and outlive the audio by design.
+- Removing one participant entirely is separate: `delete_participant_cascade()` (0028).
 
-**It is deliberately manual, and nothing runs on a schedule.** `pg_cron` and `pg_net` are
-available on the project but uninstalled; automating this would mean holding a privileged key
-inside the database of a study collecting minors' data. So the commitment depends on someone
-performing the step — it belongs in the project calendar, not only in code.
-
-⚠️ **The operational hazard this creates:** a recording deleted before it is rated is data lost
-permanently, and the reliability subsample now needs *two* passes, both inside 90 days. HealthView
-warns specifically about recordings falling due that are still unrated or missing their second
-rating.
-
-The consent form itself is not in the repository, so the code cannot confirm the two agree —
-matching the form to 90-day audio deletion plus indefinite retention of derived data remains a
-researcher task.
+The consent form is not in the repository, so the code cannot confirm that it permits keeping
+recordings indefinitely. That check is a researcher task.
 
 ### 11.8 Known operational debt
 
